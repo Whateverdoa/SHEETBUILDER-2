@@ -29,6 +29,12 @@ export function Home() {
             
             {/* Theme toggle placeholder - will be implemented later */}
             <div className="flex items-center space-x-4">
+              <a
+                href="/"
+                className="inline-flex items-center rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-700 shadow-sm transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Back to Django
+              </a>
               <span className="text-sm text-slate-500 dark:text-slate-400">
                 v1.0.0
               </span>

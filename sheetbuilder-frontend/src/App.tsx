@@ -18,10 +18,12 @@ const queryClient = new QueryClient({
   },
 })
 
+const routerBase = import.meta.env.VITE_ROUTER_BASENAME || '/'
+
 function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <Router>
+      <Router basename={routerBase}>
         <div className="App">
           <Routes>
             <Route path="/" element={<Home />} />
