@@ -102,6 +102,7 @@ public class DownloadFileTests
             new StubPdfProcessingService(),
             new StubProgressService(),
             new StubUploadReliabilityService(),
+            new StubJobHistoryService(),
             NullLogger<PdfController>.Instance,
             environment);
 
@@ -150,5 +151,17 @@ public class DownloadFileTests
         public void MarkJobCompleted(UploadFingerprint fingerprint, string jobId, PdfProcessingResponse result) => throw new NotImplementedException();
         public void MarkJobFailed(UploadFingerprint fingerprint, string jobId, string? error = null) => throw new NotImplementedException();
         public bool ShouldBlockLegacyEndpoint(long fileSizeBytes) => throw new NotImplementedException();
+    }
+
+    private sealed class StubJobHistoryService : IJobHistoryService
+    {
+        public Task<Data.Entities.JobHistoryEntity> CreateJobAsync(string jobId, string? fileName, long fileSizeBytes, int rotationAngle, string order) => Task.FromResult(new Data.Entities.JobHistoryEntity());
+        public Task UpdateJobProgressAsync(string jobId, ProcessingProgress progress) => Task.CompletedTask;
+        public Task CompleteJobAsync(string jobId, PdfProcessingResponse result) => Task.CompletedTask;
+        public Task FailJobAsync(string jobId, string errorMessage) => Task.CompletedTask;
+        public Task<Data.Entities.JobHistoryEntity?> GetJobAsync(string jobId) => Task.FromResult<Data.Entities.JobHistoryEntity?>(null);
+        public Task<List<Data.Entities.JobHistoryEntity>> GetJobsInRangeAsync(DateTime startDate, DateTime endDate) => Task.FromResult(new List<Data.Entities.JobHistoryEntity>());
+        public Task<Data.Entities.DailyStatsEntity> CalculateDailyStatsAsync(DateOnly date) => Task.FromResult(new Data.Entities.DailyStatsEntity());
+        public Task RecordCleanupAsync(int filesDeleted, long bytesFreed, int filesScanned) => Task.CompletedTask;
     }
 }

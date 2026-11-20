@@ -15,14 +15,22 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
         private readonly IPdfProcessingService _pdfProcessingService;
         private readonly IProgressService _progressService;
         private readonly IUploadReliabilityService _uploadReliabilityService;
+        private readonly IJobHistoryService _jobHistoryService;
         private readonly ILogger<PdfController> _logger;
         private readonly IWebHostEnvironment _environment;
 
-        public PdfController(IPdfProcessingService pdfProcessingService, IProgressService progressService, IUploadReliabilityService uploadReliabilityService, ILogger<PdfController> logger, IWebHostEnvironment environment)
+        public PdfController(
+            IPdfProcessingService pdfProcessingService,
+            IProgressService progressService,
+            IUploadReliabilityService uploadReliabilityService,
+            IJobHistoryService jobHistoryService,
+            ILogger<PdfController> logger,
+            IWebHostEnvironment environment)
         {
             _pdfProcessingService = pdfProcessingService;
             _progressService = progressService;
             _uploadReliabilityService = uploadReliabilityService;
+            _jobHistoryService = jobHistoryService;
             _logger = logger;
             _environment = environment;
         }
@@ -163,6 +171,14 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 jobId = registration.JobId;
                 _logger.LogInformation("🚀 Starting PDF processing with progress tracking: {FileName} (Job: {JobId})",
                     request.PdfFile.FileName, jobId);
+
+                // Create job history record
+                await _jobHistoryService.CreateJobAsync(
+                    jobId,
+                    request.PdfFile.FileName,
+                    request.PdfFile.Length,
+                    request.RotationAngle,
+                    request.Order);
 
                 string sourceFilePath;
 

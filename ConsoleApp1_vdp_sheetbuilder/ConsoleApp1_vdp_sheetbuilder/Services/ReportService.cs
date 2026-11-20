@@ -1,0 +1,401 @@
+using iText.Kernel.Pdf;
+using iText.Kernel.Colors;
+using iText.Kernel.Font;
+using iText.Layout;
+using iText.Layout.Element;
+using iText.Layout.Properties;
+using iText.IO.Font.Constants;
+using iText.Kernel.Geom;
+using Microsoft.EntityFrameworkCore;
+using ConsoleApp1_vdp_sheetbuilder.Data;
+using ConsoleApp1_vdp_sheetbuilder.Data.Entities;
+using ConsoleApp1_vdp_sheetbuilder.Models;
+
+namespace ConsoleApp1_vdp_sheetbuilder.Services;
+
+public interface IReportService
+{
+    Task<ReportSummary> GenerateReportDataAsync(DateTime startDate, DateTime endDate);
+    Task<byte[]> GeneratePdfReportAsync(DateTime startDate, DateTime endDate);
+    Task<string> GenerateDailyReportAsync(DateOnly date);
+}
+
+public class ReportService : IReportService
+{
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly IWebHostEnvironment _environment;
+    private readonly ILogger<ReportService> _logger;
+
+    // Colors for the report
+    private static readonly DeviceRgb HeaderBlue = new(41, 128, 185);
+    private static readonly DeviceRgb LightGray = new(245, 245, 245);
+    private static readonly DeviceRgb SuccessGreen = new(39, 174, 96);
+    private static readonly DeviceRgb ErrorRed = new(192, 57, 43);
+
+    public ReportService(
+        IServiceScopeFactory scopeFactory,
+        IWebHostEnvironment environment,
+        ILogger<ReportService> logger)
+    {
+        _scopeFactory = scopeFactory;
+        _environment = environment;
+        _logger = logger;
+    }
+
+    public async Task<ReportSummary> GenerateReportDataAsync(DateTime startDate, DateTime endDate)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<SheetBuilderDbContext>();
+
+        var jobs = await db.JobHistory
+            .Where(j => j.StartTime >= startDate && j.StartTime < endDate)
+            .ToListAsync();
+
+        var cleanups = await db.CleanupHistory
+            .Where(c => c.CleanupTime >= startDate && c.CleanupTime < endDate)
+            .ToListAsync();
+
+        var summary = new ReportSummary
+        {
+            StartDate = startDate,
+            EndDate = endDate,
+            TotalJobs = jobs.Count,
+            SuccessfulJobs = jobs.Count(j => j.Status == "Completed"),
+            FailedJobs = jobs.Count(j => j.Status == "Failed"),
+            TotalInputPages = jobs.Sum(j => (long)j.InputPages),
+            TotalOutputSheets = jobs.Sum(j => (long)j.OutputSheets),
+            TotalInputBytes = jobs.Sum(j => j.InputFileSizeBytes),
+            TotalOutputBytes = jobs.Sum(j => j.OutputFileSizeBytes),
+            AverageProcessingTimeSeconds = jobs.Count > 0 ? jobs.Average(j => j.ProcessingTimeSeconds) : 0,
+            AveragePagesPerSecond = jobs.Count > 0 ? jobs.Average(j => j.PagesPerSecond) : 0,
+            PeakPagesPerSecond = jobs.Count > 0 ? jobs.Max(j => j.PagesPerSecond) : 0,
+            PeakMemoryUsageMB = jobs.Count > 0 ? jobs.Max(j => j.PeakMemoryUsageMB) : 0,
+            AverageCacheHitRatio = jobs.Count > 0 ? jobs.Average(j => j.CacheHitRatio) : 0,
+            TotalFilesDeleted = cleanups.Sum(c => c.FilesDeleted),
+            TotalBytesFreed = cleanups.Sum(c => c.BytesFreed)
+        };
+
+        // Daily breakdown
+        var dailyGroups = jobs
+            .GroupBy(j => DateOnly.FromDateTime(j.StartTime))
+            .OrderBy(g => g.Key);
+
+        foreach (var group in dailyGroups)
+        {
+            summary.DailyBreakdown.Add(new DailyReportItem
+            {
+                Date = group.Key,
+                JobCount = group.Count(),
+                SuccessCount = group.Count(j => j.Status == "Completed"),
+                FailCount = group.Count(j => j.Status == "Failed"),
+                PagesProcessed = group.Sum(j => (long)j.InputPages),
+                AveragePagesPerSecond = group.Count() > 0 ? group.Average(j => j.PagesPerSecond) : 0
+            });
+        }
+
+        // Error summary
+        var errorGroups = jobs
+            .Where(j => !string.IsNullOrEmpty(j.ErrorMessage))
+            .GroupBy(j => ExtractErrorType(j.ErrorMessage!))
+            .OrderByDescending(g => g.Count())
+            .Take(5);
+
+        foreach (var group in errorGroups)
+        {
+            summary.TopErrors.Add(new ErrorSummaryItem
+            {
+                ErrorType = group.Key,
+                Count = group.Count(),
+                SampleMessage = group.First().ErrorMessage ?? ""
+            });
+        }
+
+        return summary;
+    }
+
+    public async Task<byte[]> GeneratePdfReportAsync(DateTime startDate, DateTime endDate)
+    {
+        var summary = await GenerateReportDataAsync(startDate, endDate);
+
+        using var memoryStream = new MemoryStream();
+        var writerProperties = new WriterProperties()
+            .SetCompressionLevel(CompressionConstants.BEST_COMPRESSION);
+
+        using (var writer = new PdfWriter(memoryStream, writerProperties))
+        using (var pdfDoc = new PdfDocument(writer))
+        using (var document = new Document(pdfDoc, PageSize.A4))
+        {
+            var boldFont = PdfFontFactory.CreateFont(StandardFonts.HELVETICA_BOLD);
+            var regularFont = PdfFontFactory.CreateFont(StandardFonts.HELVETICA);
+
+            // Title
+            document.Add(new Paragraph("SheetBuilder Processing Report")
+                .SetFont(boldFont)
+                .SetFontSize(24)
+                .SetFontColor(HeaderBlue)
+                .SetTextAlignment(TextAlignment.CENTER)
+                .SetMarginBottom(10));
+
+            // Date Range
+            document.Add(new Paragraph($"Report Period: {summary.StartDate:yyyy-MM-dd} to {summary.EndDate:yyyy-MM-dd}")
+                .SetFont(regularFont)
+                .SetFontSize(12)
+                .SetTextAlignment(TextAlignment.CENTER)
+                .SetMarginBottom(5));
+
+            document.Add(new Paragraph($"Generated: {summary.GeneratedAt:yyyy-MM-dd HH:mm:ss} UTC")
+                .SetFont(regularFont)
+                .SetFontSize(10)
+                .SetFontColor(ColorConstants.GRAY)
+                .SetTextAlignment(TextAlignment.CENTER)
+                .SetMarginBottom(20));
+
+            // Executive Summary Section
+            AddSectionHeader(document, "Executive Summary", boldFont);
+            AddSummaryTable(document, summary, regularFont, boldFont);
+
+            // Job Statistics Section
+            AddSectionHeader(document, "Job Statistics", boldFont);
+            AddJobStatsTable(document, summary, regularFont);
+
+            // Performance Metrics Section
+            AddSectionHeader(document, "Performance Metrics", boldFont);
+            AddPerformanceTable(document, summary, regularFont);
+
+            // Storage Metrics Section
+            AddSectionHeader(document, "Storage & Cleanup", boldFont);
+            AddStorageTable(document, summary, regularFont);
+
+            // Daily Breakdown Section (if multiple days)
+            if (summary.DailyBreakdown.Count > 1)
+            {
+                pdfDoc.AddNewPage();
+                AddSectionHeader(document, "Daily Breakdown", boldFont);
+                AddDailyBreakdownTable(document, summary.DailyBreakdown, regularFont, boldFont);
+            }
+
+            // Error Summary Section (if errors exist)
+            if (summary.TopErrors.Count > 0)
+            {
+                AddSectionHeader(document, "Error Summary", boldFont);
+                AddErrorTable(document, summary.TopErrors, regularFont, boldFont);
+            }
+
+            // Footer
+            document.Add(new Paragraph("\n---\nGenerated by SheetBuilder 2 Reporting Service")
+                .SetFont(regularFont)
+                .SetFontSize(8)
+                .SetFontColor(ColorConstants.GRAY)
+                .SetTextAlignment(TextAlignment.CENTER));
+        }
+
+        return memoryStream.ToArray();
+    }
+
+    public async Task<string> GenerateDailyReportAsync(DateOnly date)
+    {
+        var startDate = date.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+        var endDate = date.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+
+        var pdfBytes = await GeneratePdfReportAsync(startDate, endDate);
+
+        var reportsDir = System.IO.Path.Combine(_environment.WebRootPath, "Reports");
+        Directory.CreateDirectory(reportsDir);
+
+        var fileName = $"SheetBuilder_Report_{date:yyyy-MM-dd}.pdf";
+        var filePath = System.IO.Path.Combine(reportsDir, fileName);
+
+        await File.WriteAllBytesAsync(filePath, pdfBytes);
+        _logger.LogInformation("Daily report generated: {FilePath}", filePath);
+
+        return filePath;
+    }
+
+    private static void AddSectionHeader(Document document, string title, PdfFont boldFont)
+    {
+        document.Add(new Paragraph(title)
+            .SetFont(boldFont)
+            .SetFontSize(16)
+            .SetFontColor(HeaderBlue)
+            .SetMarginTop(15)
+            .SetMarginBottom(10));
+    }
+
+    private static void AddSummaryTable(Document document, ReportSummary summary, PdfFont regularFont, PdfFont boldFont)
+    {
+        var table = new Table(UnitValue.CreatePercentArray(new float[] { 1, 1, 1, 1 }))
+            .UseAllAvailableWidth()
+            .SetMarginBottom(15);
+
+        // Row 1: Job counts
+        AddMetricCell(table, "Total Jobs", summary.TotalJobs.ToString("N0"), regularFont, boldFont, null);
+        AddMetricCell(table, "Successful", summary.SuccessfulJobs.ToString("N0"), regularFont, boldFont, SuccessGreen);
+        AddMetricCell(table, "Failed", summary.FailedJobs.ToString("N0"), regularFont, boldFont, summary.FailedJobs > 0 ? ErrorRed : null);
+        AddMetricCell(table, "Success Rate", $"{summary.SuccessRate:F1}%", regularFont, boldFont, summary.SuccessRate >= 95 ? SuccessGreen : null);
+
+        document.Add(table);
+    }
+
+    private static void AddJobStatsTable(Document document, ReportSummary summary, PdfFont regularFont)
+    {
+        var table = new Table(UnitValue.CreatePercentArray(new float[] { 2, 1 }))
+            .UseAllAvailableWidth()
+            .SetMarginBottom(15);
+
+        AddTableRow(table, "Total Input Pages", summary.TotalInputPages.ToString("N0"), regularFont);
+        AddTableRow(table, "Total Output Sheets", summary.TotalOutputSheets.ToString("N0"), regularFont);
+        AddTableRow(table, "Average Processing Time", $"{summary.AverageProcessingTimeSeconds:F2} seconds", regularFont);
+        AddTableRow(table, "Average Pages/Second", $"{summary.AveragePagesPerSecond:F1}", regularFont);
+        AddTableRow(table, "Peak Pages/Second", $"{summary.PeakPagesPerSecond:F1}", regularFont);
+
+        document.Add(table);
+    }
+
+    private static void AddPerformanceTable(Document document, ReportSummary summary, PdfFont regularFont)
+    {
+        var table = new Table(UnitValue.CreatePercentArray(new float[] { 2, 1 }))
+            .UseAllAvailableWidth()
+            .SetMarginBottom(15);
+
+        AddTableRow(table, "Peak Memory Usage", $"{summary.PeakMemoryUsageMB} MB", regularFont);
+        AddTableRow(table, "Average Cache Hit Ratio", $"{summary.AverageCacheHitRatio:F1}%", regularFont);
+
+        document.Add(table);
+    }
+
+    private static void AddStorageTable(Document document, ReportSummary summary, PdfFont regularFont)
+    {
+        var table = new Table(UnitValue.CreatePercentArray(new float[] { 2, 1 }))
+            .UseAllAvailableWidth()
+            .SetMarginBottom(15);
+
+        AddTableRow(table, "Total Input Size", FormatBytes(summary.TotalInputBytes), regularFont);
+        AddTableRow(table, "Total Output Size", FormatBytes(summary.TotalOutputBytes), regularFont);
+        AddTableRow(table, "Storage Efficiency", $"{summary.StorageEfficiencyRatio:F2}x", regularFont);
+        AddTableRow(table, "Files Cleaned Up", summary.TotalFilesDeleted.ToString("N0"), regularFont);
+        AddTableRow(table, "Space Freed", FormatBytes(summary.TotalBytesFreed), regularFont);
+
+        document.Add(table);
+    }
+
+    private static void AddDailyBreakdownTable(Document document, List<DailyReportItem> dailyData, PdfFont regularFont, PdfFont boldFont)
+    {
+        var table = new Table(UnitValue.CreatePercentArray(new float[] { 1.5f, 1, 1, 1, 1.5f, 1.5f }))
+            .UseAllAvailableWidth()
+            .SetMarginBottom(15);
+
+        // Header row
+        table.AddHeaderCell(CreateHeaderCell("Date", boldFont));
+        table.AddHeaderCell(CreateHeaderCell("Jobs", boldFont));
+        table.AddHeaderCell(CreateHeaderCell("Success", boldFont));
+        table.AddHeaderCell(CreateHeaderCell("Failed", boldFont));
+        table.AddHeaderCell(CreateHeaderCell("Pages", boldFont));
+        table.AddHeaderCell(CreateHeaderCell("Avg Speed", boldFont));
+
+        foreach (var day in dailyData)
+        {
+            table.AddCell(CreateCell(day.Date.ToString("yyyy-MM-dd"), regularFont, null));
+            table.AddCell(CreateCell(day.JobCount.ToString(), regularFont, null));
+            table.AddCell(CreateCell(day.SuccessCount.ToString(), regularFont, null));
+            table.AddCell(CreateCell(day.FailCount.ToString(), regularFont, day.FailCount > 0 ? ErrorRed : null));
+            table.AddCell(CreateCell(day.PagesProcessed.ToString("N0"), regularFont, null));
+            table.AddCell(CreateCell($"{day.AveragePagesPerSecond:F1} p/s", regularFont, null));
+        }
+
+        document.Add(table);
+    }
+
+    private static void AddErrorTable(Document document, List<ErrorSummaryItem> errors, PdfFont regularFont, PdfFont boldFont)
+    {
+        var table = new Table(UnitValue.CreatePercentArray(new float[] { 2, 1, 4 }))
+            .UseAllAvailableWidth()
+            .SetMarginBottom(15);
+
+        table.AddHeaderCell(CreateHeaderCell("Error Type", boldFont));
+        table.AddHeaderCell(CreateHeaderCell("Count", boldFont));
+        table.AddHeaderCell(CreateHeaderCell("Sample Message", boldFont));
+
+        foreach (var error in errors)
+        {
+            table.AddCell(CreateCell(error.ErrorType, regularFont, ErrorRed));
+            table.AddCell(CreateCell(error.Count.ToString(), regularFont, null));
+            table.AddCell(CreateCell(TruncateString(error.SampleMessage, 100), regularFont, null));
+        }
+
+        document.Add(table);
+    }
+
+    private static void AddMetricCell(Table table, string label, string value, PdfFont regularFont, PdfFont boldFont, DeviceRgb? valueColor)
+    {
+        var cell = new Cell()
+            .SetBackgroundColor(LightGray)
+            .SetPadding(10)
+            .SetTextAlignment(TextAlignment.CENTER);
+
+        var valueParagraph = new Paragraph(value)
+            .SetFont(boldFont)
+            .SetFontSize(18);
+
+        if (valueColor != null)
+            valueParagraph.SetFontColor(valueColor);
+
+        cell.Add(valueParagraph);
+
+        cell.Add(new Paragraph(label)
+            .SetFont(regularFont)
+            .SetFontSize(10)
+            .SetFontColor(ColorConstants.GRAY));
+
+        table.AddCell(cell);
+    }
+
+    private static void AddTableRow(Table table, string label, string value, PdfFont font)
+    {
+        table.AddCell(new Cell().Add(new Paragraph(label).SetFont(font)).SetBackgroundColor(LightGray));
+        table.AddCell(new Cell().Add(new Paragraph(value).SetFont(font)));
+    }
+
+    private static Cell CreateHeaderCell(string text, PdfFont boldFont)
+    {
+        return new Cell()
+            .Add(new Paragraph(text).SetFont(boldFont).SetFontColor(ColorConstants.WHITE))
+            .SetBackgroundColor(HeaderBlue)
+            .SetTextAlignment(TextAlignment.CENTER)
+            .SetPadding(5);
+    }
+
+    private static Cell CreateCell(string text, PdfFont font, DeviceRgb? textColor)
+    {
+        var paragraph = new Paragraph(text).SetFont(font);
+        if (textColor != null)
+            paragraph.SetFontColor(textColor);
+
+        return new Cell()
+            .Add(paragraph)
+            .SetTextAlignment(TextAlignment.CENTER)
+            .SetPadding(5);
+    }
+
+    private static string ExtractErrorType(string errorMessage)
+    {
+        if (errorMessage.Contains("OutOfMemory")) return "Memory Error";
+        if (errorMessage.Contains("IOException")) return "I/O Error";
+        if (errorMessage.Contains("timeout", StringComparison.OrdinalIgnoreCase)) return "Timeout";
+        if (errorMessage.Contains("corrupt", StringComparison.OrdinalIgnoreCase)) return "Corrupt PDF";
+        if (errorMessage.Contains("password", StringComparison.OrdinalIgnoreCase)) return "Password Protected";
+        return "Other";
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes >= 1024 * 1024 * 1024) return $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB";
+        if (bytes >= 1024 * 1024) return $"{bytes / (1024.0 * 1024.0):F2} MB";
+        if (bytes >= 1024) return $"{bytes / 1024.0:F2} KB";
+        return $"{bytes} bytes";
+    }
+
+    private static string TruncateString(string str, int maxLength)
+    {
+        return str.Length <= maxLength ? str : str[..(maxLength - 3)] + "...";
+    }
+}

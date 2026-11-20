@@ -1,7 +1,9 @@
 using ConsoleApp1_vdp_sheetbuilder.Services;
 using ConsoleApp1_vdp_sheetbuilder.Models;
+using ConsoleApp1_vdp_sheetbuilder.Data;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.IIS;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -28,6 +30,28 @@ builder.Services.AddSingleton<IUploadReliabilityService, UploadReliabilityServic
 
 // Register background file cleanup service
 builder.Services.AddHostedService<FileCleanupService>();
+
+// Configure SQLite database for job history and reporting
+var dbPath = Path.Combine(
+    builder.Environment.ContentRootPath,
+    builder.Configuration.GetValue<string>("Database:Path") ?? "Data/sheetbuilder.db"
+);
+Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+
+builder.Services.AddDbContext<SheetBuilderDbContext>(options =>
+    options.UseSqlite($"Data Source={dbPath}"));
+
+// Register job history service
+builder.Services.AddSingleton<IJobHistoryService, JobHistoryService>();
+
+// Configure reporting options
+builder.Services.Configure<ReportingOptions>(builder.Configuration.GetSection("Reporting"));
+
+// Register report service
+builder.Services.AddScoped<IReportService, ReportService>();
+
+// Register daily report background service
+builder.Services.AddHostedService<DailyReportBackgroundService>();
 
 // Register HttpContextAccessor for timeout middleware
 builder.Services.AddHttpContextAccessor();
@@ -110,6 +134,9 @@ app.UseStaticFiles();
 app.UseAuthorization();
 
 app.MapControllers();
+
+// Initialize database
+await DatabaseInitializer.InitializeAsync(app.Services);
 
 app.Run();
 

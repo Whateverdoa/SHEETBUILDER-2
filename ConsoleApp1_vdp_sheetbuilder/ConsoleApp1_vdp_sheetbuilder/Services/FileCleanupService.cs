@@ -8,16 +8,19 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         private readonly ILogger<FileCleanupService> _logger;
         private readonly IWebHostEnvironment _environment;
         private readonly FileStorageOptions _storageOptions;
+        private readonly IJobHistoryService? _jobHistoryService;
         private readonly TimeSpan _cleanupInterval = TimeSpan.FromHours(6); // Run cleanup every 6 hours
 
         public FileCleanupService(
             ILogger<FileCleanupService> logger,
             IWebHostEnvironment environment,
-            IOptions<FileStorageOptions> storageOptions)
+            IOptions<FileStorageOptions> storageOptions,
+            IJobHistoryService? jobHistoryService = null)
         {
             _logger = logger;
             _environment = environment;
             _storageOptions = storageOptions.Value;
+            _jobHistoryService = jobHistoryService;
         }
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -87,6 +90,12 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             else
             {
                 _logger.LogDebug("File cleanup completed. No files needed cleanup.");
+            }
+
+            // Record cleanup stats to database
+            if (_jobHistoryService != null && (deletedCount > 0 || files.Length > 0))
+            {
+                _ = _jobHistoryService.RecordCleanupAsync(deletedCount, totalSize, files.Length);
             }
         }
     }

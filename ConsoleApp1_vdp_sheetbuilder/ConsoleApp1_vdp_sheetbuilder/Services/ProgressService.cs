@@ -21,11 +21,13 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         private readonly ConcurrentDictionary<string, JobStatus> _jobs = new();
         private readonly ConcurrentDictionary<string, List<TaskCompletionSource<ProcessingProgress>>> _subscribers = new();
         private readonly ILogger<ProgressService> _logger;
+        private readonly IJobHistoryService? _jobHistoryService;
         private readonly Timer _cleanupTimer;
 
-        public ProgressService(ILogger<ProgressService> logger)
+        public ProgressService(ILogger<ProgressService> logger, IJobHistoryService? jobHistoryService = null)
         {
             _logger = logger;
+            _jobHistoryService = jobHistoryService;
             // Clean up old jobs every 5 minutes
             _cleanupTimer = new Timer(CleanupCallback, null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
         }
@@ -107,6 +109,9 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
 
             var duration = job.EndTime.Value - job.StartTime;
             _logger.LogInformation("✅ Job {JobId} completed in {Duration:F1}s", jobId, duration.TotalSeconds);
+
+            // Persist to database
+            _ = _jobHistoryService?.CompleteJobAsync(jobId, result);
         }
 
         public void FailJob(string jobId, string errorMessage)
@@ -124,6 +129,9 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             UpdateProgress(jobId, progress);
 
             _logger.LogError("❌ Job {JobId} failed: {Error}", jobId, errorMessage);
+
+            // Persist to database
+            _ = _jobHistoryService?.FailJobAsync(jobId, errorMessage);
         }
 
         public JobStatus? GetJobStatus(string jobId)
