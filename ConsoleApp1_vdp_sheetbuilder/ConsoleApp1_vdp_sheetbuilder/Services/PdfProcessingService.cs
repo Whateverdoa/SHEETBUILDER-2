@@ -91,7 +91,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 var (cosAngle, sinAngle) = GetCachedRotationValues(rotationAngle);
 
                 // Process PDF with optimized memory and performance patterns
-                using (PdfDocument sourceDocument = new PdfDocument(CreatePdfReader(sourceFilePath)))
+                using (PdfDocument sourceDocument = OpenSourceDocument(sourceFilePath))
                 using (PdfDocument outputDocument = new PdfDocument(CreatePdfWriter(outputFilePath)))
                 {
                     totalPages = sourceDocument.GetNumberOfPages();
@@ -312,7 +312,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 progressService.UpdateStage(jobId, ProcessingStage.PreparingDimensions, "Analyzing document structure...");
 
                 // Use memory-saving reader for large files
-                using (PdfDocument sourceDocument = new PdfDocument(CreatePdfReader(sourceFilePath)))
+                using (PdfDocument sourceDocument = OpenSourceDocument(sourceFilePath))
                 using (PdfDocument outputDocument = new PdfDocument(CreatePdfWriter(outputFilePath)))
                 {
                     totalPages = sourceDocument.GetNumberOfPages();
@@ -594,7 +594,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 progressService.UpdateStage(jobId, ProcessingStage.PreparingDimensions, "Analyzing document structure...");
 
                 // Process PDF with optimized memory and performance patterns
-                using (PdfDocument sourceDocument = new PdfDocument(CreatePdfReader(sourceFilePath)))
+                using (PdfDocument sourceDocument = OpenSourceDocument(sourceFilePath))
                 using (PdfDocument outputDocument = new PdfDocument(CreatePdfWriter(outputFilePath)))
                 {
                     totalPages = sourceDocument.GetNumberOfPages();
@@ -929,7 +929,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             string newFilePath = GetNewFilePath(filePath, postfix);
 
             // Create optimized writer properties for file size reduction
-            using (PdfDocument sourceDocument = new PdfDocument(CreatePdfReader(filePath)))
+            using (PdfDocument sourceDocument = OpenSourceDocument(filePath))
             using (PdfDocument newDocument = new PdfDocument(CreatePdfWriter(newFilePath)))
             {
                 int pageCount = sourceDocument.GetNumberOfPages();
@@ -970,6 +970,25 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         private static PdfReader CreatePdfReader(string path)
         {
             return new PdfReader(path);
+        }
+
+        private static readonly PdfName DocumentPartKey = new("DPart");
+
+        /// <summary>
+        /// Opens a source PDF for imposition. PDF/VT exports (e.g. Esko VDP) give every page a
+        /// /DPart link into a document-part tree that references all pages. Copying a page would
+        /// otherwise pull that tree, and every original page with its content, into the output
+        /// as unreachable objects (up to 2x file size, more for reversed jobs). The source is
+        /// opened read-only, so this only changes the in-memory copy, never the file on disk.
+        /// </summary>
+        private static PdfDocument OpenSourceDocument(string path)
+        {
+            var document = new PdfDocument(CreatePdfReader(path));
+            for (int i = 1; i <= document.GetNumberOfPages(); i++)
+            {
+                document.GetPage(i).GetPdfObject().Remove(DocumentPartKey);
+            }
+            return document;
         }
 
 
