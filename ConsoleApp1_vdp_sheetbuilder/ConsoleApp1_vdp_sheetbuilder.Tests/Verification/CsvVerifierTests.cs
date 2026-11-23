@@ -600,4 +600,54 @@ public class CsvVerifierTests
         Assert.Equal(5, retry.Page);
         Assert.Equal(new[] { "Code128" }, retry.Formats);
     }
+
+    // Review probe (fix round 1): a dual-code label whose second barcode, in another symbology, is wired to a
+    // value that is no Kolom column. Present on every row, so it is a real barcode, not a misread.
+    [Fact]
+    public void DualCodeLabel_SecondSymbologyWiredWrongOnEveryRow_Blocks()
+    {
+        var csv = RealLike();
+        var pages = new FakePages(40, (p, _, formats) =>
+        {
+            var codes = new List<DecodedBarcode>();
+            for (var k = 1; k <= 3; k++)
+            {
+                codes.Add(new DecodedBarcode(V(p, k), "QR_CODE", Centres[k - 1]));
+                if (formats is null || formats.Contains("CODE_128"))
+                    codes.Add(new DecodedBarcode("ORD" + (5000 + p), "CODE_128", Centres[k - 1] + 40));
+            }
+            return Page(p, 3) with { Barcodes = codes };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.All(report.Lanes, l => Assert.Equal(20, l.Wrong));
+        Assert.Equal(0, report.IgnoredMisreads);
+    }
+
+    // The guard: excluded decodes in a lane on at least half of its checked rows are real, like static artwork.
+    // Measured misread rates per lane: A17291 Quick 2/20 (lane 1), Full <= 2.6%; Etiflex Full <= 0.12%.
+    [Theory]
+    [InlineData(9, VerificationOutcome.Passed)]
+    [InlineData(10, VerificationOutcome.Blocked)]
+    public void OtherSymbologyInALane_IgnoredOnlyWhenSporadic(int rowsWithIt, VerificationOutcome expected)
+    {
+        var csv = RealLike();
+        var checkedRows = Enumerable.Range(2, 10).Concat(Enumerable.Range(31, 10)).ToList();
+        var on = checkedRows.Take(rowsWithIt).ToHashSet();
+        // A different value per row (one value on half the rows would be static artwork, a separate rule).
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3);
+            if (!on.Contains(p)) return page;
+            return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode($"327322{p:D2}", "EAN_8", 130)).ToList() };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(expected, report.Outcome);
+        Assert.Equal(expected == VerificationOutcome.Passed ? rowsWithIt : 0, report.IgnoredMisreads);
+        Assert.Equal(expected == VerificationOutcome.Passed ? 0 : rowsWithIt, report.Lanes[0].Wrong);
+    }
 }

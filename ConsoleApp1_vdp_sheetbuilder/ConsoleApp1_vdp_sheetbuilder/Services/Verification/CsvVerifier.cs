@@ -85,6 +85,7 @@ public static class CsvVerifier
         job.FindStaticBarcodes();
         job.FindJobFormats();
         job.FindLaneCentres();
+        job.FindSystematicOtherSymbology();
 
         // Pass 2: re-read rows where an expected lane has no barcode, with only those lanes as retry bands and
         // only the job's symbologies (another symbology's reader can claim a real barcode, see IsMisread).
@@ -152,6 +153,7 @@ public static class CsvVerifier
         private readonly int _lanes;
         private HashSet<string> _static = new(StringComparer.Ordinal);
         private HashSet<string> _formats = new(StringComparer.Ordinal);
+        private HashSet<int> _realOtherLanes = new();
         private double[] _centres = Array.Empty<double>();
 
         public Job(VerificationCsv csv, IReadOnlyCollection<string> covering, IReadOnlyList<int> rows)
@@ -230,7 +232,9 @@ public static class CsvVerifier
         /// The symbologies this job's barcodes use: the formats of decoded barcodes that equal a Kolom value of
         /// their row. Empty when none does (then nothing is excluded as a misread).
         /// </summary>
-        public IReadOnlyCollection<string>? Formats => _formats.Count > 0 ? _formats.OrderBy(f => f, StringComparer.Ordinal).ToList() : null;
+        public IReadOnlyCollection<string>? Formats => _formats.Count > 0 && _realOtherLanes.Count == 0
+            ? _formats.OrderBy(f => f, StringComparer.Ordinal).ToList()
+            : null; // a lane with a real barcode in another symbology must keep being decoded in it
 
         public void FindJobFormats()
         {
@@ -241,15 +245,38 @@ public static class CsvVerifier
         }
 
         /// <summary>
-        /// A decode in a symbology the job does not use whose value is no Kolom value of its row is a misread,
-        /// not a barcode: ZXing's EAN-8 reader (8 digits, one check digit) finds such codes in printed text and
-        /// in QR modules (Weber A17291, Etiflex S-103096; 200 dpi only), and on some pages it claims a real
-        /// Code 128 at every resolution, hiding it (A17291 page 6033). Such a lane is re-read with only the job's
-        /// symbologies. A wrongly linked barcode is in the template's symbology, or carries a CSV value, so it is
-        /// never excluded here.
+        /// A sporadic decode in a symbology the job does not use, whose value is no Kolom value of its row, is a
+        /// misread: ZXing's EAN-8 reader (8 digits, one check digit) finds such codes in printed text and in QR
+        /// modules (Weber A17291, Etiflex S-103096; 200 dpi only), and on some pages it claims a real Code 128 at
+        /// every resolution, hiding it (A17291 page 6033); such a lane is re-read with only the job's symbologies.
+        /// Sporadic means: in a lane where such decodes occur on fewer than half of the checked rows that expect
+        /// a barcode (measured: A17291 at most 2 of 20 Quick rows and 2.6% in Full; Etiflex 0.12%). Where they
+        /// occur on half or more, they are a real barcode (for example the second code of a dual-code label wired
+        /// to a wrong value) and count as wrong, like any other barcode in the lane.
         /// </summary>
         private bool IsMisread(int i, DecodedBarcode b) =>
+            IsOtherSymbologyNonCsv(i, b) && (_realOtherLanes.Count == 0 || !_realOtherLanes.Contains(LaneAt(b.CentreX)));
+
+        private bool IsOtherSymbologyNonCsv(int i, DecodedBarcode b) =>
             _formats.Count > 0 && !_formats.Contains(b.Format) && ColumnOf(_rows[i], Clean(b.Value)) is null;
+
+        /// <summary>
+        /// Lanes where non-CSV decodes in another symbology occur on at least half of the checked rows that expect
+        /// a barcode in that lane: those decodes are a real barcode, not misreads (see IsMisread). Needs the lane
+        /// centres.
+        /// </summary>
+        public void FindSystematicOtherSymbology()
+        {
+            _realOtherLanes = new HashSet<int>();
+            for (var k = 1; k <= _lanes; k++)
+            {
+                var lane = k;
+                var expecting = Enumerable.Range(0, _rows.Count).Where(i => UncoveredLanes(_rows[i]).Contains(lane)).ToList();
+                var with = expecting.Count(i => Readings[i].Barcodes.Any(b =>
+                    !_static.Contains(Clean(b.Value)) && IsOtherSymbologyNonCsv(i, b) && LaneAt(b.CentreX) == lane));
+                if (with > 0 && with * 2 >= expecting.Count) _realOtherLanes.Add(lane);
+            }
+        }
 
         // Barcodes of reading i that are checked: not static artwork and not misreads.
         private IEnumerable<DecodedBarcode> Variable(int i) =>
