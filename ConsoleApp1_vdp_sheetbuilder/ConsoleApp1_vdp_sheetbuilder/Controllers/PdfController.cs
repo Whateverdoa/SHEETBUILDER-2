@@ -446,8 +446,9 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
         }
 
         /// <summary>
-        /// Download a job's output. This is the download URL handed out in results: clean names repeat across
-        /// jobs (same input, rotation and order), so the lock and the file are both resolved per job.
+        /// Download a job's output: the only download route (the former name-based /download/{filename} route
+        /// is gone; it could serve an output mid-verification). Clean names repeat across jobs (same input,
+        /// rotation and order), so the lock and the file are both resolved per job.
         /// 423 while verification blocks the job (until an override), 503 when the lock cannot be checked.
         /// </summary>
         [HttpGet("jobs/{jobId}/download")]
@@ -490,73 +491,6 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
             return PhysicalFile(filePath, "application/pdf", GetCleanFilename(Path.GetFileName(filePath)), enableRangeProcessing: true);
         }
 
-        /// <summary>
-        /// Legacy download by file name (clean or stored). The lock of the physical file it resolves applies.
-        /// Prefer <see cref="DownloadJob"/>: a clean name resolves to the newest file of that name.
-        /// </summary>
-        /// <param name="filename">Name of the file to download</param>
-        /// <param name="deleteAfterDownload">Whether to delete the file after download</param>
-        /// <returns>File download or error</returns>
-        [HttpGet("download/{filename}")]
-        public async Task<ActionResult> DownloadFile(string filename, [FromQuery] bool deleteAfterDownload = false)
-        {
-            try
-            {
-                var filePath = ResolveFilePath(_storage.Root, filename);
-
-                if (filePath is null)
-                {
-                    return NotFound(new { success = false, message = "File not found or may have already been downloaded" });
-                }
-
-                filename = Path.GetFileName(filePath);
-
-                JobVerificationEntity? record;
-                try
-                {
-                    record = await _verificationStore.GetByOutputFileAsync(filename);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Could not read verification record for {Filename}; download refused", filename);
-                    return StoreUnavailable();
-                }
-
-                if (record != null && IsLocked(record))
-                {
-                    return Locked(record);
-                }
-
-                var contentType = "application/pdf";
-                var cleanFilename = GetCleanFilename(filename);
-
-                if (deleteAfterDownload)
-                {
-                    // Delete after response completes to keep storage tidy while still streaming
-                    HttpContext.Response.OnCompleted(() =>
-                    {
-                        try
-                        {
-                            System.IO.File.Delete(filePath);
-                            _logger.LogInformation("File deleted after download: {Filename}", filename);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogWarning(ex, "Failed to delete file after download: {Filename}", filename);
-                        }
-                        return Task.CompletedTask;
-                    });
-                }
-
-                return PhysicalFile(filePath, contentType, cleanFilename, enableRangeProcessing: true);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error downloading file: {Filename}", filename);
-                return StatusCode(500, new { success = false, message = "Error downloading file" });
-            }
-        }
-
         private static bool IsLocked(JobVerificationEntity record) =>
             record.Outcome == nameof(VerificationOutcome.Blocked) && record.OverrideAt == null;
 
@@ -587,34 +521,6 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 // fall through to the generic headline
             }
             return "Verification blocked this job";
-        }
-
-        private static string? ResolveFilePath(string uploadsDir, string requestedFilename)
-        {
-            if (string.IsNullOrWhiteSpace(requestedFilename))
-            {
-                return null;
-            }
-
-            if (!Directory.Exists(uploadsDir))
-            {
-                return null;
-            }
-
-            var safeFilename = Path.GetFileName(requestedFilename);
-            var directPath = Path.Combine(uploadsDir, safeFilename);
-
-            if (System.IO.File.Exists(directPath))
-            {
-                return directPath;
-            }
-
-            var searchPattern = $"*_{safeFilename}";
-            var matchingFile = Directory.EnumerateFiles(uploadsDir, searchPattern, SearchOption.TopDirectoryOnly)
-                .OrderByDescending(path => System.IO.File.GetLastWriteTimeUtc(path))
-                .FirstOrDefault();
-
-            return matchingFile;
         }
 
         private string GetCleanFilename(string guidFilename)

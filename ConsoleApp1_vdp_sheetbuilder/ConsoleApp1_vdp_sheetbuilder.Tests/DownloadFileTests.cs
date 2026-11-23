@@ -23,14 +23,16 @@ public class DownloadFileTests
     private const string OriginalName = "sample_A180_REV.pdf";
 
     [Fact]
-    public async Task DownloadFile_UsingCleanFilename_ResolvesStoredFile()
+    public async Task DownloadJob_ServesThatJobsStoredFile_UnderCleanName()
     {
         var storage = CreateTempStorage();
         try
         {
-            var storedPath = Store(storage, out _);
+            var storedPath = Store(storage, out var storedName);
+            Store(storage, out _); // another job, same clean name
+            var store = new StubStore { Record = Record("j1", storedName, "Passed") };
 
-            var result = await CreateController(storage).DownloadFile(OriginalName, deleteAfterDownload: false);
+            var result = await CreateController(storage, store).DownloadJob("j1");
 
             var physicalFile = Assert.IsType<PhysicalFileResult>(result);
             Assert.Equal(storedPath, physicalFile.FileName);
@@ -44,47 +46,23 @@ public class DownloadFileTests
     }
 
     [Fact]
-    public async Task DownloadFile_WithStoredFilename_StillWorks()
-    {
-        var storage = CreateTempStorage();
-        try
-        {
-            var storedPath = Store(storage, out var storedName);
-
-            var result = await CreateController(storage).DownloadFile(storedName, deleteAfterDownload: false);
-
-            var physicalFile = Assert.IsType<PhysicalFileResult>(result);
-            Assert.Equal(storedPath, physicalFile.FileName);
-            Assert.Equal(OriginalName, physicalFile.FileDownloadName);
-        }
-        finally
-        {
-            Cleanup(storage);
-        }
-    }
-
-    [Fact]
-    public async Task DownloadFile_BlockedPhysicalFile_Returns423()
+    public async Task DownloadJob_Blocked_Returns423_UntilOverride()
     {
         var storage = CreateTempStorage();
         try
         {
             Store(storage, out var storedName);
-            var store = new StubStore
-            {
-                Record = new JobVerificationEntity
-                {
-                    JobId = "j1", OutputFileName = storedName, Outcome = "Blocked",
-                    ReportJson = "{\"headline\":\"2 wrong barcodes\"}"
-                }
-            };
+            var record = Record("j1", storedName, "Blocked");
+            var store = new StubStore { Record = record };
 
-            var result = await CreateController(storage, store).DownloadFile(OriginalName);
+            var result = await CreateController(storage, store).DownloadJob("j1");
 
             var locked = Assert.IsType<ObjectResult>(result);
             Assert.Equal(423, locked.StatusCode);
-            Assert.Equal(storedName, store.LookedUp);
             Assert.Contains("2 wrong barcodes", System.Text.Json.JsonSerializer.Serialize(locked.Value));
+
+            record.OverrideAt = DateTime.UtcNow;
+            Assert.IsType<PhysicalFileResult>(await CreateController(storage, store).DownloadJob("j1"));
         }
         finally
         {
@@ -93,14 +71,14 @@ public class DownloadFileTests
     }
 
     [Fact]
-    public async Task DownloadFile_StoreUnreadable_Returns503()
+    public async Task DownloadJob_StoreUnreadable_Returns503()
     {
         var storage = CreateTempStorage();
         try
         {
             Store(storage, out _);
 
-            var result = await CreateController(storage, new StubStore { Throw = true }).DownloadFile(OriginalName);
+            var result = await CreateController(storage, new StubStore { Throw = true }).DownloadJob("j1");
 
             Assert.Equal(503, Assert.IsType<ObjectResult>(result).StatusCode);
         }
@@ -109,6 +87,36 @@ public class DownloadFileTests
             Cleanup(storage);
         }
     }
+
+    [Fact]
+    public async Task DownloadJob_NoRecordNoResult_Returns404()
+    {
+        var storage = CreateTempStorage();
+        try
+        {
+            Store(storage, out _);
+
+            var result = await CreateController(storage).DownloadJob("j1");
+
+            Assert.IsType<NotFoundObjectResult>(result);
+        }
+        finally
+        {
+            Cleanup(storage);
+        }
+    }
+
+    [Fact]
+    public void LegacyFilenameRoute_IsGone()
+    {
+        Assert.Null(typeof(PdfController).GetMethod("DownloadFile"));
+    }
+
+    private static JobVerificationEntity Record(string jobId, string storedName, string outcome) => new()
+    {
+        JobId = jobId, OutputFileName = storedName, Outcome = outcome,
+        ReportJson = "{\"headline\":\"2 wrong barcodes\"}"
+    };
 
     [Fact]
     public void Storage_InsideWebRoot_IsRefused()
@@ -169,7 +177,6 @@ public class DownloadFileTests
     {
         public JobVerificationEntity? Record { get; init; }
         public bool Throw { get; init; }
-        public string? LookedUp { get; private set; }
 
         public Task SaveAsync(string jobId, string? csvPath, string outputFileName, VerificationReport report) => Task.CompletedTask;
         public Task<JobVerificationEntity?> GetByJobAsync(string jobId) =>
@@ -177,7 +184,6 @@ public class DownloadFileTests
         public Task<JobVerificationEntity?> GetByOutputFileAsync(string outputFileName)
         {
             if (Throw) throw new InvalidOperationException("db down");
-            LookedUp = outputFileName;
             return Task.FromResult(Record?.OutputFileName == outputFileName ? Record : null);
         }
         public Task<bool> OverrideAsync(string jobId, string reason) => Task.FromResult(false);
@@ -198,7 +204,7 @@ public class DownloadFileTests
         public void CompleteJob(string jobId, PdfProcessingResponse result) => throw new NotImplementedException();
         public void BlockJob(string jobId, PdfProcessingResponse result) => throw new NotImplementedException();
         public void FailJob(string jobId, string errorMessage) => throw new NotImplementedException();
-        public JobStatus? GetJobStatus(string jobId) => throw new NotImplementedException();
+        public JobStatus? GetJobStatus(string jobId) => null;
         public IAsyncEnumerable<ProcessingProgress> SubscribeToProgress(string jobId, CancellationToken cancellationToken) => throw new NotImplementedException();
         public void CleanupOldJobs() => throw new NotImplementedException();
     }

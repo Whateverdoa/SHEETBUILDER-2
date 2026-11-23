@@ -150,4 +150,33 @@ public class JobVerificationStoreTests : IDisposable
         Assert.False(await store.OverrideAsync("j1", "a long enough reason"));
         Assert.False(await store.OverrideAsync("missing", "a long enough reason"));
     }
+
+    [Fact]
+    public async Task Override_Concurrent_ExactlyOneWins()
+    {
+        using (var scope = await InitScope())
+        {
+            var store = scope.ServiceProvider.GetRequiredService<IJobVerificationStore>();
+            for (var i = 0; i < 20; i++) await store.SaveAsync($"j{i}", null, "out.pdf", Report());
+        }
+
+        for (var i = 0; i < 20; i++)
+        {
+            var job = $"j{i}";
+            using var a = _sp.CreateScope();
+            using var b = _sp.CreateScope();
+            var storeA = a.ServiceProvider.GetRequiredService<IJobVerificationStore>();
+            var storeB = b.ServiceProvider.GetRequiredService<IJobVerificationStore>();
+            var start = new TaskCompletionSource();
+            var ta = Task.Run(async () => { await start.Task; return await storeA.OverrideAsync(job, "reason from operator A"); });
+            var tb = Task.Run(async () => { await start.Task; return await storeB.OverrideAsync(job, "reason from operator B"); });
+            start.SetResult();
+            var results = await Task.WhenAll(ta, tb);
+
+            Assert.Equal(1, results.Count(r => r));
+            using var check = _sp.CreateScope();
+            var stored = await check.ServiceProvider.GetRequiredService<IJobVerificationStore>().GetByJobAsync(job);
+            Assert.Equal(results[0] ? "reason from operator A" : "reason from operator B", stored!.OverrideReason);
+        }
+    }
 }

@@ -60,10 +60,16 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 return Ok(await listing.WaitAsync(TimeSpan.FromSeconds(Math.Max(1, _options.LookupTimeoutSeconds)),
                     HttpContext.RequestAborted));
             }
+            catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+            {
+                // Client went away: nobody to answer. Observe the still-running listing's outcome.
+                ObserveInBackground(listing);
+                return new EmptyResult();
+            }
             catch (TimeoutException)
             {
                 // The listing keeps running in the background; observe its outcome so it never goes unobserved.
-                _ = listing.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                ObserveInBackground(listing);
                 return StatusCode(StatusCodes.Status504GatewayTimeout,
                     new { message = "The Cerm folder did not answer in time; try again." });
             }
@@ -81,6 +87,9 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "The Cerm folder is not available." });
             }
         }
+
+        private static void ObserveInBackground(Task listing) =>
+            _ = listing.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
 
         /// <summary>
         /// Unlocks the download of a blocked job. The reason (trimmed, at least 10 characters) and time are stored;

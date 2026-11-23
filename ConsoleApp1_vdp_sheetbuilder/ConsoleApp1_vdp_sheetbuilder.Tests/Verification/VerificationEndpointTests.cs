@@ -174,13 +174,6 @@ public sealed class VerificationEndpointTests : IDisposable
         Assert.True(body.Locked);
         Assert.StartsWith("CSV could not be read", body.Headline);
 
-        // the legacy name-based route applies the same lock to the file it resolves
-        var physical = (await Stored(app, end.JobId!))!.OutputFileName;
-        foreach (var name in new[] { CleanName, physical })
-        {
-            using var legacy = await client.GetAsync($"/api/pdf/download/{Uri.EscapeDataString(name)}");
-            Assert.Equal((HttpStatusCode)423, legacy.StatusCode);
-        }
     }
 
     [Fact]
@@ -204,14 +197,8 @@ public sealed class VerificationEndpointTests : IDisposable
             Assert.Equal(CleanName, r.Content.Headers.ContentDisposition?.FileName?.Trim('"'));
         }
 
-        // legacy route by physical name: each file carries its own job's lock
-        var blockedPhysical = (await Stored(app, blocked.JobId!))!.OutputFileName;
-        var openPhysical = (await Stored(app, open.JobId!))!.OutputFileName;
-        Assert.NotEqual(blockedPhysical, openPhysical);
-        using (var r = await client.GetAsync($"/api/pdf/download/{Uri.EscapeDataString(blockedPhysical)}"))
-            Assert.Equal((HttpStatusCode)423, r.StatusCode);
-        using (var r = await client.GetAsync($"/api/pdf/download/{Uri.EscapeDataString(openPhysical)}"))
-            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        // each job's record names its own physical file
+        Assert.NotEqual((await Stored(app, blocked.JobId!))!.OutputFileName, (await Stored(app, open.JobId!))!.OutputFileName);
     }
 
     [Fact]
@@ -222,14 +209,68 @@ public sealed class VerificationEndpointTests : IDisposable
 
         var end = await RunJobAsync(client, Form(blocked: false));
         Assert.Equal("Completed", end.Stage);
-        var physical = Path.GetFileName(Directory.EnumerateFiles(app.StoragePath, "*_" + CleanName).Single());
 
-        foreach (var url in new[] { JobDownload(end.JobId!), $"/api/pdf/download/{CleanName}", $"/api/pdf/download/{physical}" })
+        using var response = await client.GetAsync(JobDownload(end.JobId!));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.NotEqual("application/pdf", response.Content.Headers.ContentType?.MediaType);
+    }
+
+    [Fact]
+    public async Task LegacyFilenameRoute_Returns404_DuringAndAfterVerification()
+    {
+        var csv = Path.Combine(_cermRoot, "good.csv");
+        File.WriteAllText(csv, "Kolom_1,pdf_1,omschrijving_1\n1,a.pdf,x\n2,a.pdf,x\n");
+        var gate = new GatedInspectors();
+        await using var app = App(s => s.AddSingleton<IPageInspectorFactory>(gate));
+        using var client = app.CreateClient();
+
+        var form = Form(blocked: false);
+        form.Add(new StringContent("good.csv"), "csvPath");
+        using var startResponse = await client.PostAsync("/api/pdf/process-with-progress", form);
+        var start = (await startResponse.Content.ReadFromJsonAsync<StatusDto>(Json))!;
+
+        // mid-verification: the output exists, no record yet
+        Assert.True(gate.Entered.Wait(TimeSpan.FromSeconds(30)), "verification did not start");
+        var physical = Path.GetFileName(Assert.Single(Directory.EnumerateFiles(app.StoragePath, "*_" + CleanName)));
+        foreach (var name in new[] { CleanName, physical, "*" + CleanName, "*" })
         {
-            using var response = await client.GetAsync(url);
-            Assert.True(response.StatusCode == HttpStatusCode.ServiceUnavailable, $"{url}: {response.StatusCode}");
-            Assert.NotEqual("application/pdf", response.Content.Headers.ContentType?.MediaType);
+            using var r = await client.GetAsync($"/api/pdf/download/{Uri.EscapeDataString(name)}");
+            Assert.True(r.StatusCode == HttpStatusCode.NotFound, $"{name}: {r.StatusCode}");
         }
+        using (var r = await client.GetAsync(JobDownload(start.JobId!)))
+            Assert.Equal(HttpStatusCode.NotFound, r.StatusCode);
+
+        gate.Release.Set();
+        var end = await StatusAsync(client, start.JobId!, waitForEnd: true);
+        Assert.Equal("VerificationFailed", end.Stage);
+        foreach (var name in new[] { CleanName, physical })
+        {
+            using var r = await client.GetAsync($"/api/pdf/download/{Uri.EscapeDataString(name)}");
+            Assert.True(r.StatusCode == HttpStatusCode.NotFound, $"{name}: {r.StatusCode}");
+        }
+    }
+
+    [Fact]
+    public async Task Browse_ClientAbort_ReturnsWithoutError()
+    {
+        var hang = new CermFs(
+            p => { Thread.Sleep(TimeSpan.FromSeconds(3)); return Array.Empty<string>(); },
+            p => Array.Empty<string>());
+        var controller = new ConsoleApp1_vdp_sheetbuilder.Controllers.VerificationController(
+            new UnreadableStore(), new CermJobIndex(new VerificationOptions { CermRoot = _cermRoot }, hang), hang,
+            Microsoft.Extensions.Options.Options.Create(new VerificationOptions { CermRoot = _cermRoot, LookupTimeoutSeconds = 30 }),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ConsoleApp1_vdp_sheetbuilder.Controllers.VerificationController>.Instance);
+        using var aborted = new CancellationTokenSource();
+        controller.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+        {
+            HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestAborted = aborted.Token }
+        };
+
+        var call = controller.Browse("Klant");
+        aborted.Cancel();
+        var result = await call;
+
+        Assert.IsType<Microsoft.AspNetCore.Mvc.EmptyResult>(result.Result);
     }
 
     [Fact]
@@ -463,6 +504,19 @@ public sealed class VerificationEndpointTests : IDisposable
         using var r = await client.GetAsync("/api/verification/browse?path=Klant");
         Assert.Equal(HttpStatusCode.GatewayTimeout, r.StatusCode);
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"took {watch.Elapsed}");
+    }
+
+    /// <summary>Blocks the first inspector open until released, then fails (the job ends Blocked).</summary>
+    private sealed class GatedInspectors : IPageInspectorFactory
+    {
+        public ManualResetEventSlim Entered { get; } = new();
+        public ManualResetEventSlim Release { get; } = new();
+        public IPageInspector Open(string pdfPath)
+        {
+            Entered.Set();
+            Release.Wait(TimeSpan.FromSeconds(30));
+            throw new InvalidOperationException("inspector unavailable");
+        }
     }
 
     /// <summary>Saves (fails silently for non-blocked jobs) but can never be read.</summary>

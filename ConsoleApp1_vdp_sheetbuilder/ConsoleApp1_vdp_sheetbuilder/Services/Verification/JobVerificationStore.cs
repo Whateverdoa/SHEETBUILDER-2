@@ -66,12 +66,13 @@ public class JobVerificationStore : IJobVerificationStore
         reason = (reason ?? string.Empty).Trim();
         if (reason.Length < MinOverrideReasonLength) return false;
 
-        var e = await _db.JobVerification.FirstOrDefaultAsync(v => v.JobId == jobId);
-        if (e == null || e.Outcome != nameof(VerificationOutcome.Blocked) || e.OverrideAt != null) return false;
-
-        e.OverrideReason = reason;
-        e.OverrideAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync();
-        return true;
+        // One conditional UPDATE: of two concurrent overrides exactly one matches the row (OverrideAt still null).
+        var now = DateTime.UtcNow;
+        var changed = await _db.JobVerification
+            .Where(v => v.JobId == jobId && v.Outcome == nameof(VerificationOutcome.Blocked) && v.OverrideAt == null)
+            .ExecuteUpdateAsync(set => set
+                .SetProperty(v => v.OverrideReason, reason)
+                .SetProperty(v => v.OverrideAt, now));
+        return changed == 1;
     }
 }

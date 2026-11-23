@@ -42,9 +42,8 @@ FileStorage__MaxStorageAgeDays=3
 - **Behavior**: Serves exactly that job's output. `423 Locked` while CSV verification blocks the job
   (until an operator override), `503` when the verification records cannot be read.
 
-### Option 2: Legacy download by file name, with optional auto-delete
-- **URL**: `/api/pdf/download/{filename}?deleteAfterDownload=true`
-- **Behavior**: Resolves the stored file (newest match for a clean name) and applies that file's lock.
+The former name-based route `/api/pdf/download/{filename}` was removed: it could serve an output while
+verification was still running. `AutoDeleteAfterDownload` is currently not used.
 
 ## Storage Directory Options
 
@@ -78,14 +77,13 @@ POST /api/pdf/process
 POST /api/pdf/process-with-progress
 ```
 
-### Download with auto-delete option
+### Download a job's output
 ```http
-GET /api/pdf/download/{filename}?deleteAfterDownload=true
+GET /api/pdf/jobs/{jobId}/download
 ```
 
 ### Check file status
 Files are accessible until:
-- Manually deleted via the download endpoint
 - Automatically cleaned up by the background service
 - Manually removed from the file system
 
@@ -96,13 +94,11 @@ Files are accessible until:
 - Set `MaxStorageAgeDays=1` for quick cleanup
 
 ### For Production
-- Set `AutoDeleteAfterDownload=true` if downloads are one-time only
 - Configure appropriate `MaxStorageAgeDays` based on your use case
 - Monitor disk space usage
 - Consider implementing additional security measures for file access
 
 ### For High-Volume Environments
-- Use the auto-delete download endpoint
 - Set shorter `MaxStorageAgeDays`
 - Consider implementing file compression
 - Monitor the cleanup service logs for performance
@@ -121,7 +117,7 @@ Files are accessible until:
 - Ensure the application has write permissions to the storage directory
 
 ### Download Endpoint Returns 404
-- Verify the filename includes the GUID prefix
+- Verify the job id (the `downloadUrl` from the job result)
 - Check if the file was already deleted by auto-cleanup
 - Ensure the file exists in the configured storage directory
 
