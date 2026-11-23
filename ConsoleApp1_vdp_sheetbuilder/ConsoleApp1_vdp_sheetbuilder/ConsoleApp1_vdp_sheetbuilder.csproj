@@ -11,6 +11,8 @@
     <ItemGroup>
       <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
       <PackageReference Include="itext7" Version="8.0.5" />
+      <PackageReference Include="PDFtoImage" Version="5.4.0" />
+      <PackageReference Include="ZXing.Net.Bindings.SkiaSharp" Version="0.16.25" />
       <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="8.0.0" />
       <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="8.0.0" />
       <PackageReference Include="itext7.bouncy-castle-adapter" Version="8.0.5" />
