@@ -1,4 +1,5 @@
 using ConsoleApp1_vdp_sheetbuilder.Services;
+using ConsoleApp1_vdp_sheetbuilder.Services.Imposition;
 using ConsoleApp1_vdp_sheetbuilder.Models;
 using ConsoleApp1_vdp_sheetbuilder.Data;
 using Microsoft.AspNetCore.Http.Features;
@@ -19,6 +20,9 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
 // Register PDF processing service
+// The PDF library behind the service is chosen by "Imposition:Engine" (default: itext)
+builder.Services.AddSingleton<IImpositionEngine>(sp => ImpositionEngines.Create(
+    builder.Configuration["Imposition:Engine"], sp.GetRequiredService<ILoggerFactory>().CreateLogger("Imposition")));
 builder.Services.AddScoped<IPdfProcessingService, PdfProcessingService>();
 
 // Register progress service as singleton for job tracking across requests

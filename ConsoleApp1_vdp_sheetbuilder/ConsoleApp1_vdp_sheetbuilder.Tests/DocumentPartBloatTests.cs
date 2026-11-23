@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Threading.Tasks;
 using ConsoleApp1_vdp_sheetbuilder.Services;
+using ConsoleApp1_vdp_sheetbuilder.Services.Imposition;
 using iText.Kernel.Pdf;
 using PageSize = iText.Kernel.Geom.PageSize;
 using Path = System.IO.Path;
@@ -37,7 +38,7 @@ public sealed class DocumentPartBloatTests : IDisposable
         var sourcePath = Path.Combine(_workDir, "vdp-source.pdf");
         CreatePdfWithDocumentParts(sourcePath, SourcePageCount);
 
-        var service = new PdfProcessingService(new TestWebHostEnvironment(), NullLogger<PdfProcessingService>.Instance);
+        var service = new PdfProcessingService(new TestWebHostEnvironment(), new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance);
         var progress = new ProgressService(NullLogger<ProgressService>.Instance);
         var jobId = progress.CreateJob();
 
