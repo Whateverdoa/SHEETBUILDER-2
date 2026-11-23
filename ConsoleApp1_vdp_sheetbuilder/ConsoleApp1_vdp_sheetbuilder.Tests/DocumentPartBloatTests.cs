@@ -40,7 +40,7 @@ public sealed class DocumentPartBloatTests : IDisposable
         var sourcePath = Path.Combine(_workDir, "vdp-source.pdf");
         CreatePdfWithDocumentParts(sourcePath, SourcePageCount);
 
-        var service = new PdfProcessingService(new TestWebHostEnvironment(), new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance,
+        var service = new PdfProcessingService(new JobFileStorage(_workDir), new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance,
             new PdfPageInspectorFactory(), new NullVerificationStore(), Options.Create(new VerificationOptions()));
         var progress = new ProgressService(NullLogger<ProgressService>.Instance);
         var jobId = progress.CreateJob();
@@ -109,13 +109,4 @@ public sealed class DocumentPartBloatTests : IDisposable
         public Task<bool> OverrideAsync(string jobId, string reason) => Task.FromResult(false);
     }
 
-    private sealed class TestWebHostEnvironment : IWebHostEnvironment
-    {
-        public string EnvironmentName { get; set; } = "Development";
-        public string ApplicationName { get; set; } = "Test";
-        public string WebRootPath { get; set; } = string.Empty;
-        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
-        public string ContentRootPath { get; set; } = string.Empty;
-        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
-    }
 }

@@ -4,6 +4,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using ConsoleApp1_vdp_sheetbuilder.Controllers;
+using ConsoleApp1_vdp_sheetbuilder.Data.Entities;
 using ConsoleApp1_vdp_sheetbuilder.Models;
 using ConsoleApp1_vdp_sheetbuilder.Services;
 using Microsoft.AspNetCore.Hosting;
@@ -19,96 +20,141 @@ namespace ConsoleApp1_vdp_sheetbuilder.Tests;
 
 public class DownloadFileTests
 {
+    private const string OriginalName = "sample_A180_REV.pdf";
+
     [Fact]
-    public void DownloadFile_UsingCleanFilename_ResolvesStoredFile()
+    public async Task DownloadFile_UsingCleanFilename_ResolvesStoredFile()
     {
-        var webRoot = CreateTempWebRoot();
+        var storage = CreateTempStorage();
         try
         {
-            var uploads = Path.Combine(webRoot, "uploads");
-            Directory.CreateDirectory(uploads);
+            var storedPath = Store(storage, out _);
 
-            var originalName = "sample_A180_REV.pdf";
-            var storedName = $"{Guid.NewGuid():N}_{originalName}";
-            var storedPath = Path.Combine(uploads, storedName);
-            File.WriteAllText(storedPath, "test");
-
-            var controller = CreateController(webRoot);
-
-            var result = controller.DownloadFile(originalName, deleteAfterDownload: false);
+            var result = await CreateController(storage).DownloadFile(OriginalName, deleteAfterDownload: false);
 
             var physicalFile = Assert.IsType<PhysicalFileResult>(result);
             Assert.Equal(storedPath, physicalFile.FileName);
-            Assert.Equal(originalName, physicalFile.FileDownloadName);
+            Assert.Equal(OriginalName, physicalFile.FileDownloadName);
             Assert.Equal("application/pdf", physicalFile.ContentType);
         }
         finally
         {
-            CleanupTempWebRoot(webRoot);
+            Cleanup(storage);
         }
     }
 
     [Fact]
-    public void DownloadFile_WithStoredFilename_StillWorks()
+    public async Task DownloadFile_WithStoredFilename_StillWorks()
     {
-        var webRoot = CreateTempWebRoot();
+        var storage = CreateTempStorage();
         try
         {
-            var uploads = Path.Combine(webRoot, "uploads");
-            Directory.CreateDirectory(uploads);
+            var storedPath = Store(storage, out var storedName);
 
-            var originalName = "sample_A180_REV.pdf";
-            var storedName = $"{Guid.NewGuid():N}_{originalName}";
-            var storedPath = Path.Combine(uploads, storedName);
-            File.WriteAllText(storedPath, "test");
-
-            var controller = CreateController(webRoot);
-
-            var result = controller.DownloadFile(storedName, deleteAfterDownload: false);
+            var result = await CreateController(storage).DownloadFile(storedName, deleteAfterDownload: false);
 
             var physicalFile = Assert.IsType<PhysicalFileResult>(result);
             Assert.Equal(storedPath, physicalFile.FileName);
-            Assert.Equal(originalName, physicalFile.FileDownloadName);
+            Assert.Equal(OriginalName, physicalFile.FileDownloadName);
         }
         finally
         {
-            CleanupTempWebRoot(webRoot);
+            Cleanup(storage);
         }
     }
 
-    private static string CreateTempWebRoot()
+    [Fact]
+    public async Task DownloadFile_BlockedPhysicalFile_Returns423()
     {
-        var basePath = Path.Combine(Path.GetTempPath(), "sheetbuilder-tests", Guid.NewGuid().ToString("N"));
-        var webRoot = Path.Combine(basePath, "wwwroot");
-        Directory.CreateDirectory(webRoot);
-        return webRoot;
+        var storage = CreateTempStorage();
+        try
+        {
+            Store(storage, out var storedName);
+            var store = new StubStore
+            {
+                Record = new JobVerificationEntity
+                {
+                    JobId = "j1", OutputFileName = storedName, Outcome = "Blocked",
+                    ReportJson = "{\"headline\":\"2 wrong barcodes\"}"
+                }
+            };
+
+            var result = await CreateController(storage, store).DownloadFile(OriginalName);
+
+            var locked = Assert.IsType<ObjectResult>(result);
+            Assert.Equal(423, locked.StatusCode);
+            Assert.Equal(storedName, store.LookedUp);
+            Assert.Contains("2 wrong barcodes", System.Text.Json.JsonSerializer.Serialize(locked.Value));
+        }
+        finally
+        {
+            Cleanup(storage);
+        }
     }
 
-    private static void CleanupTempWebRoot(string webRoot)
+    [Fact]
+    public async Task DownloadFile_StoreUnreadable_Returns503()
     {
-        var basePath = Path.GetDirectoryName(webRoot);
+        var storage = CreateTempStorage();
+        try
+        {
+            Store(storage, out _);
+
+            var result = await CreateController(storage, new StubStore { Throw = true }).DownloadFile(OriginalName);
+
+            Assert.Equal(503, Assert.IsType<ObjectResult>(result).StatusCode);
+        }
+        finally
+        {
+            Cleanup(storage);
+        }
+    }
+
+    [Fact]
+    public void Storage_InsideWebRoot_IsRefused()
+    {
+        var web = Path.Combine(Path.GetTempPath(), "sheetbuilder-tests", Guid.NewGuid().ToString("N"), "wwwroot");
+        Assert.Throws<InvalidOperationException>(() =>
+            JobFileStorage.Create(new FileStorageOptions { StorageDirectory = Path.Combine(web, "uploads") }, "/app", web));
+        var ok = JobFileStorage.Create(new FileStorageOptions(), "/app", web);
+        Assert.Equal(Path.GetFullPath("/app/Data/files"), ok.Root);
+    }
+
+    private static string Store(string storage, out string storedName)
+    {
+        storedName = $"{Guid.NewGuid()}_{OriginalName}";
+        var storedPath = Path.Combine(storage, storedName);
+        File.WriteAllText(storedPath, "test");
+        return storedPath;
+    }
+
+    private static string CreateTempStorage()
+    {
+        var storage = Path.Combine(Path.GetTempPath(), "sheetbuilder-tests", Guid.NewGuid().ToString("N"), "files");
+        Directory.CreateDirectory(storage);
+        return storage;
+    }
+
+    private static void Cleanup(string storage)
+    {
+        var basePath = Path.GetDirectoryName(storage);
         if (!string.IsNullOrEmpty(basePath) && Directory.Exists(basePath))
         {
             Directory.Delete(basePath, recursive: true);
         }
     }
 
-    private static PdfController CreateController(string webRoot)
+    private static PdfController CreateController(string storage, IJobVerificationStore? store = null)
     {
-        var environment = new TestWebHostEnvironment
-        {
-            WebRootPath = webRoot,
-            ContentRootPath = webRoot,
-        };
-
         var controller = new PdfController(
             new StubPdfProcessingService(),
             new StubProgressService(),
             new StubUploadReliabilityService(),
             new StubJobHistoryService(),
             NullLogger<PdfController>.Instance,
-            environment,
+            new JobFileStorage(storage),
             new ServiceCollection().BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(),
+            store ?? new StubStore(),
             Options.Create(new VerificationOptions()));
 
         controller.ControllerContext = new ControllerContext
@@ -119,14 +165,22 @@ public class DownloadFileTests
         return controller;
     }
 
-    private sealed class TestWebHostEnvironment : IWebHostEnvironment
+    private sealed class StubStore : IJobVerificationStore
     {
-        public string EnvironmentName { get; set; } = "Development";
-        public string ApplicationName { get; set; } = "Test";
-        public string WebRootPath { get; set; } = string.Empty;
-        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
-        public string ContentRootPath { get; set; } = string.Empty;
-        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        public JobVerificationEntity? Record { get; init; }
+        public bool Throw { get; init; }
+        public string? LookedUp { get; private set; }
+
+        public Task SaveAsync(string jobId, string? csvPath, string outputFileName, VerificationReport report) => Task.CompletedTask;
+        public Task<JobVerificationEntity?> GetByJobAsync(string jobId) =>
+            Throw ? throw new InvalidOperationException("db down") : Task.FromResult(Record?.JobId == jobId ? Record : null);
+        public Task<JobVerificationEntity?> GetByOutputFileAsync(string outputFileName)
+        {
+            if (Throw) throw new InvalidOperationException("db down");
+            LookedUp = outputFileName;
+            return Task.FromResult(Record?.OutputFileName == outputFileName ? Record : null);
+        }
+        public Task<bool> OverrideAsync(string jobId, string reason) => Task.FromResult(false);
     }
 
     private sealed class StubPdfProcessingService : IPdfProcessingService

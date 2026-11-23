@@ -106,16 +106,6 @@ public sealed class VerificationPipelineTests : IDisposable
 
     // ---------- direct service harness ----------
 
-    private sealed class Env : IWebHostEnvironment
-    {
-        public string EnvironmentName { get; set; } = "Development";
-        public string ApplicationName { get; set; } = "Test";
-        public string WebRootPath { get; set; } = string.Empty;
-        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
-        public string ContentRootPath { get; set; } = string.Empty;
-        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
-    }
-
     private sealed class MemoryStore : IJobVerificationStore
     {
         public Dictionary<string, (string? CsvPath, string Output, VerificationReport Report)> Saved { get; } = new();
@@ -180,7 +170,7 @@ public sealed class VerificationPipelineTests : IDisposable
     }
 
     private PdfProcessingService Service(IPageInspectorFactory factory, IJobVerificationStore store) =>
-        new(new Env { WebRootPath = _work }, new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance,
+        new(new JobFileStorage(_work), new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance,
             factory, store, Options.Create(new VerificationOptions { CermRoot = _cermRoot }));
 
     // ---------- HTTP harness ----------
@@ -257,7 +247,7 @@ public sealed class VerificationPipelineTests : IDisposable
         Assert.Equal(VerificationOutcome.Blocked, end.Result.Verification!.Outcome);
         Assert.Equal(Pages, end.Result.InputPages);
 
-        var output = Directory.EnumerateFiles(Path.Combine(app.WebRootPath, "uploads"), "*J1_vdp1_A0_NORM.pdf").SingleOrDefault();
+        var output = Directory.EnumerateFiles(app.StoragePath, "*J1_vdp1_A0_NORM.pdf").SingleOrDefault();
         Assert.NotNull(output);
 
         var stored = await Stored(app, start.JobId!);
@@ -507,7 +497,7 @@ public sealed class VerificationPipelineTests : IDisposable
 
         Assert.Equal("Failed", end.Stage);
         Assert.Null(end.Result?.DownloadUrl);
-        Assert.Empty(Directory.EnumerateFiles(Path.Combine(app.WebRootPath, "uploads")));
+        Assert.Empty(Directory.EnumerateFiles(app.StoragePath));
     }
 
     [Fact]
@@ -524,7 +514,7 @@ public sealed class VerificationPipelineTests : IDisposable
         var end = await WaitForEndAsync(client, start.JobId!);
 
         Assert.Equal("Failed", end.Stage);
-        Assert.Empty(Directory.EnumerateFiles(Path.Combine(app.WebRootPath, "uploads")));
+        Assert.Empty(Directory.EnumerateFiles(app.StoragePath));
     }
 
     [Fact]

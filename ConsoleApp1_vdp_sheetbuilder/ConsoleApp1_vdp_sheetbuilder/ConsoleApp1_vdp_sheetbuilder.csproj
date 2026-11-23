@@ -28,4 +28,10 @@
 <!--      <PackageReference Include="xunit" Version="2.9.2" />-->
     </ItemGroup>
 
+    <ItemGroup>
+      <!-- runtime job files (uploads and outputs), never part of the build -->
+      <None Remove="Data/files/**" />
+      <Content Remove="Data/files/**" />
+    </ItemGroup>
+
 </Project>

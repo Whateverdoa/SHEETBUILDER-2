@@ -9,7 +9,7 @@ services:
       - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:80
     volumes:
-      - ./wwwroot/uploads:/app/wwwroot/uploads
+      - ./Data/files:/app/Data/files
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost/api/pdf/health"]

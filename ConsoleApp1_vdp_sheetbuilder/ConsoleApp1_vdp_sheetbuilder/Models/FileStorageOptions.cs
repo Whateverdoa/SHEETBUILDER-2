@@ -3,10 +3,13 @@ namespace ConsoleApp1_vdp_sheetbuilder.Models
     public class FileStorageOptions
     {
         /// <summary>
-        /// Directory where processed files are stored (relative to wwwroot)
-        /// Default: "uploads"
+        /// Directory where uploads and processed files are stored, relative to the content root (or absolute).
+        /// It must not be inside wwwroot: job files are only handed out through the API, which applies the
+        /// verification download lock. Default: "Data/files"
         /// </summary>
-        public string StorageDirectory { get; set; } = "uploads";
+        public string StorageDirectory { get; set; } = DefaultDirectory;
+
+        public const string DefaultDirectory = "Data/files";
 
         /// <summary>
         /// Whether to automatically delete files after download
@@ -21,13 +24,12 @@ namespace ConsoleApp1_vdp_sheetbuilder.Models
         public int MaxStorageAgeDays { get; set; } = 7;
 
         /// <summary>
-        /// Get the full storage path (wwwroot/StorageDirectory)
+        /// Full storage path: &lt;ContentRoot&gt;/StorageDirectory (an absolute StorageDirectory is used as is).
         /// </summary>
-        /// <param name="webRootPath">Web root path from IWebHostEnvironment</param>
-        /// <returns>Full storage directory path</returns>
-        public string GetStoragePath(string webRootPath)
+        /// <param name="contentRootPath">Content root path from IWebHostEnvironment</param>
+        public string GetStoragePath(string contentRootPath)
         {
-            return Path.Combine(webRootPath, StorageDirectory);
+            return Path.GetFullPath(Path.Combine(contentRootPath, StorageDirectory));
         }
     }
 }

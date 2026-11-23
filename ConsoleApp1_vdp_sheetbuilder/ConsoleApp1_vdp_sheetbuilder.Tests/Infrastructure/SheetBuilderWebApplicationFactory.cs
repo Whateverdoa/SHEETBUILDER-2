@@ -13,6 +13,7 @@ public sealed class SheetBuilderWebApplicationFactory : WebApplicationFactory<Pr
 {
     private readonly string _webRoot;
     private readonly string _dbPath;
+    private readonly string _storage;
     private readonly IDictionary<string, string?> _settings;
     private readonly Action<IServiceCollection>? _services;
 
@@ -23,10 +24,14 @@ public sealed class SheetBuilderWebApplicationFactory : WebApplicationFactory<Pr
         _webRoot = Path.Combine(Path.GetTempPath(), "sheetbuilder-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_webRoot);
         _dbPath = Path.Combine(_webRoot + "-db", "sheetbuilder.db");
+        _storage = _webRoot + "-files";
         _settings = settings ?? new Dictionary<string, string?>();
     }
 
     public string WebRootPath => _webRoot;
+
+    /// <summary>Non-public job file storage (uploads and outputs) of this app instance.</summary>
+    public string StoragePath => _storage;
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -36,7 +41,9 @@ public sealed class SheetBuilderWebApplicationFactory : WebApplicationFactory<Pr
         {
             var overrides = new Dictionary<string, string?>
             {
-                ["FileStorage:Directory"] = "uploads",
+                ["FileStorage:Directory"] = _storage,
+                // never scan the real Cerm share from tests; tests that need one set their own root
+                ["Verification:CermRoot"] = _webRoot + "-cerm",
                 ["UploadReliability:EnforceProgressForLarge"] = "false",
                 ["UploadReliability:LargeFileThresholdMb"] = "500",
                 ["Database:Path"] = _dbPath
@@ -62,6 +69,10 @@ public sealed class SheetBuilderWebApplicationFactory : WebApplicationFactory<Pr
                 if (Directory.Exists(_webRoot))
                 {
                     Directory.Delete(_webRoot, recursive: true);
+                }
+                if (Directory.Exists(_storage))
+                {
+                    Directory.Delete(_storage, recursive: true);
                 }
                 Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
                 var dbDir = Path.GetDirectoryName(_dbPath)!;

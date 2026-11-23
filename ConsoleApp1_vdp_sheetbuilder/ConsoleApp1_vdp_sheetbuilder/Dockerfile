@@ -27,14 +27,14 @@ RUN dotnet publish "ConsoleApp1_vdp_sheetbuilder.csproj" -c Release -o /app/publ
 FROM base AS final
 WORKDIR /app
 
-# Create uploads directory
-RUN mkdir -p /app/wwwroot/uploads
+# Create job file storage (not under wwwroot: downloads only via the API)
+RUN mkdir -p /app/Data/files
 
 # Copy the published application
 COPY --from=publish /app/publish .
 
-# Set permissions for uploads directory
-RUN chmod 755 /app/wwwroot/uploads
+# Set permissions for job file storage
+RUN chmod 755 /app/Data/files
 
 # Expose port 80
 EXPOSE 80

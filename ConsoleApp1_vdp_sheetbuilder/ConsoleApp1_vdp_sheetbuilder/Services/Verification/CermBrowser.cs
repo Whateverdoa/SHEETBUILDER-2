@@ -5,7 +5,11 @@ public record CermEntry(string Name, string RelativePath, bool IsFolder);
 /// <summary>Lists folders and CSV files under the Cerm root, confined to that root.</summary>
 public static class CermBrowser
 {
-    public static IReadOnlyList<CermEntry> List(string cermRoot, string relativePath)
+    /// <summary>
+    /// Lists <paramref name="relativePath"/> under the root. Touches the share (unbounded): callers on a request
+    /// path wrap it in a timed wait. <paramref name="fs"/> replaces the filesystem in tests.
+    /// </summary>
+    public static IReadOnlyList<CermEntry> List(string cermRoot, string relativePath, CermFs? fs = null)
     {
         var root = Path.GetFullPath(cermRoot).TrimEnd(Path.DirectorySeparatorChar);
         var rel = (relativePath ?? string.Empty).Replace('\\', '/').Trim('/');
@@ -15,19 +19,20 @@ public static class CermBrowser
         {
             throw new UnauthorizedAccessException("Path is outside the Cerm root.");
         }
-        if (!Directory.Exists(dir))
+        if (fs == null && !Directory.Exists(dir))
         {
             throw new DirectoryNotFoundException("Folder not found.");
         }
+        fs ??= CermFs.Real;
 
         var entries = new List<CermEntry>();
-        foreach (var d in Directory.EnumerateDirectories(dir))
+        foreach (var d in fs.Dirs(dir))
         {
             var name = Path.GetFileName(d);
             if (name.StartsWith('.')) continue;
             entries.Add(new CermEntry(name, Join(rel, name), true));
         }
-        foreach (var f in Directory.EnumerateFiles(dir))
+        foreach (var f in fs.Files(dir))
         {
             var name = Path.GetFileName(f);
             if (name.StartsWith('.')) continue;

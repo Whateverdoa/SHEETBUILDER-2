@@ -27,5 +27,21 @@ namespace ConsoleApp1_vdp_sheetbuilder.Models
 
         /// <summary>True when verification blocked the job: the download stays locked until an override.</summary>
         public bool DownloadLocked { get; set; }
+
+        /// <summary>Physical name of the output in job storage ({guid}_{clean name}); server side only.</summary>
+        [JsonIgnore]
+        public string? StoredFileName { get; set; }
+
+        /// <summary>The only download route for a job's output (keyed per job: clean names are not unique).</summary>
+        public static string JobDownloadUrl(string jobId) => $"/api/pdf/jobs/{Uri.EscapeDataString(jobId)}/download";
+
+        /// <summary>Copy with the given lock state: a locked result never carries a download URL.</summary>
+        public PdfProcessingResponse WithLock(bool locked)
+        {
+            var copy = (PdfProcessingResponse)MemberwiseClone();
+            copy.DownloadLocked = locked;
+            copy.DownloadUrl = locked || string.IsNullOrEmpty(JobId) ? null : JobDownloadUrl(JobId);
+            return copy;
+        }
     }
 }

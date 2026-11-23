@@ -25,17 +25,17 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
     /// </summary>
     public class PdfProcessingService : IPdfProcessingService
     {
-        private readonly IWebHostEnvironment _environment;
+        private readonly JobFileStorage _storage;
         private readonly IImpositionEngine _engine;
         private readonly ILogger<PdfProcessingService> _logger;
         private readonly IPageInspectorFactory _inspectors;
         private readonly IJobVerificationStore _verificationStore;
         private readonly VerificationOptions _verification;
 
-        public PdfProcessingService(IWebHostEnvironment environment, IImpositionEngine engine, ILogger<PdfProcessingService> logger,
+        public PdfProcessingService(JobFileStorage storage, IImpositionEngine engine, ILogger<PdfProcessingService> logger,
             IPageInspectorFactory inspectors, IJobVerificationStore verificationStore, IOptions<VerificationOptions> verification)
         {
-            _environment = environment;
+            _storage = storage;
             _engine = engine;
             _logger = logger;
             _inspectors = inspectors;
@@ -69,8 +69,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
 
         private async Task<string> SaveUploadAsync(IFormFile pdfFile)
         {
-            var uploadsDir = Path.Combine(_environment.WebRootPath, "uploads");
-            Directory.CreateDirectory(uploadsDir);
+            var uploadsDir = _storage.EnsureCreated();
             var sourceFilePath = UploadPaths.ForUpload(uploadsDir, pdfFile.FileName);
             using var stream = new FileStream(sourceFilePath, FileMode.Create, FileAccess.Write);
             await pdfFile.CopyToAsync(stream);
@@ -134,9 +133,12 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
 
                 // The source must still exist here: verification reads the uploaded VDP PDF, not the sheets.
                 var report = Verify(sourceFilePath, response.InputPages, csvPath, mode, progress);
-                await StoreAsync(jobId, csvPath, cleanFileName, report);
+                // The record is keyed by job and names the physical output: clean names repeat across jobs.
+                var storedFileName = Path.GetFileName(outputFilePath);
+                await StoreAsync(jobId, csvPath, storedFileName, report);
                 response.JobId = jobId;
                 response.Verification = report;
+                response.StoredFileName = storedFileName;
                 response.DownloadLocked = report.Outcome == VerificationOutcome.Blocked;
 
                 progress?.Stage(ProcessingStage.Finalizing, "Preparing download and cleanup...");
@@ -144,7 +146,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 response.Success = true;
                 response.Message = successMessage;
                 response.OutputFileName = cleanFileName;
-                response.DownloadUrl = $"/api/pdf/download/{Uri.EscapeDataString(cleanFileName)}";
+                response.DownloadUrl = response.DownloadLocked ? null : PdfProcessingResponse.JobDownloadUrl(jobId);
                 _logger.LogInformation("PDF with custom-sized pages created successfully! Output file: {OutputFilePath}", outputFilePath);
             }
             catch (Exception ex)

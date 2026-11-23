@@ -7,6 +7,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
     {
         private readonly ILogger<FileCleanupService> _logger;
         private readonly IWebHostEnvironment _environment;
+        private readonly JobFileStorage _storage;
         private readonly FileStorageOptions _storageOptions;
         private readonly IJobHistoryService? _jobHistoryService;
         private readonly TimeSpan _cleanupInterval = TimeSpan.FromHours(6); // Run cleanup every 6 hours
@@ -14,11 +15,13 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         public FileCleanupService(
             ILogger<FileCleanupService> logger,
             IWebHostEnvironment environment,
+            JobFileStorage storage,
             IOptions<FileStorageOptions> storageOptions,
             IJobHistoryService? jobHistoryService = null)
         {
             _logger = logger;
             _environment = environment;
+            _storage = storage;
             _storageOptions = storageOptions.Value;
             _jobHistoryService = jobHistoryService;
         }
@@ -31,7 +34,12 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             {
                 try
                 {
-                    PerformCleanup();
+                    PerformCleanup(_storage.Root, recordStats: true);
+                    // Job files used to live in wwwroot/uploads (no longer served); let the leftovers age out.
+                    if (!string.IsNullOrEmpty(_environment.WebRootPath))
+                    {
+                        PerformCleanup(Path.Combine(_environment.WebRootPath, "uploads"), recordStats: false);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -42,10 +50,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             }
         }
 
-        private void PerformCleanup()
+        private void PerformCleanup(string storageDirectory, bool recordStats)
         {
-            var storageDirectory = _storageOptions.GetStoragePath(_environment.WebRootPath);
-
             if (!Directory.Exists(storageDirectory))
             {
                 _logger.LogDebug("Storage directory does not exist: {Directory}", storageDirectory);
@@ -93,7 +99,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             }
 
             // Record cleanup stats to database
-            if (_jobHistoryService != null && (deletedCount > 0 || files.Length > 0))
+            if (recordStats && _jobHistoryService != null && (deletedCount > 0 || files.Length > 0))
             {
                 _ = _jobHistoryService.RecordCleanupAsync(deletedCount, totalSize, files.Length);
             }
