@@ -28,21 +28,28 @@ public sealed class PdfPageInspector : IPageInspector
     };
 
     private readonly byte[] _pdfBytes;
+    private readonly MemoryStream _stream;
     private readonly PdfDocument _doc;
+    private bool _disposed;
 
     public PdfPageInspector(string pdfPath)
     {
         _pdfBytes = File.ReadAllBytes(pdfPath);
-        _doc = new PdfDocument(new PdfReader(new MemoryStream(_pdfBytes)));
+        _stream = new MemoryStream(_pdfBytes, writable: false);
+        _doc = new PdfDocument(new PdfReader(_stream));
     }
 
     public int PageCount => _doc.GetNumberOfPages();
 
     public PageReading Read(int pageNumber, IReadOnlyList<(float Left, float Right)>? retryBands = null)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (pageNumber < 1 || pageNumber > PageCount)
+            throw new ArgumentOutOfRangeException(nameof(pageNumber), pageNumber, $"Page must be 1..{PageCount}.");
+
         var page = _doc.GetPage(pageNumber);
-        var box = page.GetPageSize();
-        var pageWidth = box.GetWidth();
+        var frame = PageFrame.For(page);
+        var pageWidth = frame.RenderedWidth;
 
         var barcodes = new List<DecodedBarcode>();
         using (var bmp = Render(pageNumber, FirstPassDpi))
@@ -71,7 +78,7 @@ public sealed class PdfPageInspector : IPageInspector
             }
         }
 
-        return new PageReading(pageNumber, pageWidth, barcodes, ExtractText(page, box.GetLeft()));
+        return new PageReading(pageNumber, pageWidth, barcodes, ExtractText(page, frame));
     }
 
     // PDFtoImage is annotated for Android/iOS/browser/Linux/macOS/Windows, which covers every platform we deploy to.
@@ -109,34 +116,95 @@ public sealed class PdfPageInspector : IPageInspector
 
     private static bool IsCodabarGuard(char c) => char.ToUpperInvariant(c) is >= 'A' and <= 'D';
 
-    private static IReadOnlyList<TextRun> ExtractText(PdfPage page, float pageLeft)
+    private static IReadOnlyList<TextRun> ExtractText(PdfPage page, PageFrame frame)
     {
-        var listener = new WordListener(pageLeft);
+        var listener = new WordListener(frame);
         new PdfCanvasProcessor(listener).ProcessPageContent(page);
         return listener.Runs;
     }
 
+    /// <summary>
+    /// The page as PDFium renders it: CropBox (intersected with MediaBox) with /Rotate applied.
+    /// Maps user-space points to a horizontal offset from the rendered page's left edge.
+    /// </summary>
+    private readonly record struct PageFrame(float Left, float Bottom, float Width, float Height, int Rotation)
+    {
+        public float RenderedWidth => Rotation is 90 or 270 ? Height : Width;
+
+        public static PageFrame For(PdfPage page)
+        {
+            var media = page.GetMediaBox();
+            var crop = page.GetCropBox() ?? media;
+            var left = Math.Max(media.GetLeft(), crop.GetLeft());
+            var bottom = Math.Max(media.GetBottom(), crop.GetBottom());
+            var right = Math.Min(media.GetRight(), crop.GetRight());
+            var top = Math.Min(media.GetTop(), crop.GetTop());
+            if (right <= left || top <= bottom)
+            {
+                left = media.GetLeft(); bottom = media.GetBottom(); right = media.GetRight(); top = media.GetTop();
+            }
+            var rotation = ((page.GetRotation() % 360) + 360) % 360;
+            return new PageFrame(left, bottom, right - left, top - bottom, rotation);
+        }
+
+        public float RenderedX(float x, float y)
+        {
+            var dx = x - Left;
+            var dy = y - Bottom;
+            return Rotation switch
+            {
+                90 => dy,
+                180 => Width - dx,
+                270 => Height - dy,
+                _ => dx
+            };
+        }
+    }
+
     private sealed class WordListener : IEventListener
     {
-        private readonly float _pageLeft;
+        private readonly PageFrame _frame;
         public List<TextRun> Runs { get; } = new();
 
-        public WordListener(float pageLeft) => _pageLeft = pageLeft;
+        public WordListener(PageFrame frame) => _frame = frame;
 
         public void EventOccurred(IEventData data, EventType type)
         {
             if (type != EventType.RENDER_TEXT || data is not TextRenderInfo info) return;
-            var text = info.GetText();
-            if (string.IsNullOrWhiteSpace(text)) return;
-            var a = info.GetBaseline().GetStartPoint();
-            var b = info.GetBaseline().GetEndPoint();
-            var centre = (a.Get(0) + b.Get(0)) / 2f - _pageLeft;
-            foreach (var word in text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
-                Runs.Add(new TextRun(word, centre));
+
+            // Each word gets its own centre, from the base-line extent of its characters.
+            float? start = null, end = null;
+            var word = new System.Text.StringBuilder();
+            void Flush()
+            {
+                if (word.Length > 0 && start.HasValue && end.HasValue)
+                    Runs.Add(new TextRun(word.ToString(), (start.Value + end.Value) / 2f));
+                word.Clear(); start = null; end = null;
+            }
+
+            foreach (var ch in info.GetCharacterRenderInfos())
+            {
+                var text = ch.GetText();
+                if (string.IsNullOrEmpty(text) || text.All(char.IsWhiteSpace)) { Flush(); continue; }
+                var a = ch.GetBaseline().GetStartPoint();
+                var b = ch.GetBaseline().GetEndPoint();
+                var xa = _frame.RenderedX(a.Get(0), a.Get(1));
+                var xb = _frame.RenderedX(b.Get(0), b.Get(1));
+                start ??= xa;
+                end = xb;
+                word.Append(text);
+            }
+            Flush();
         }
 
         public ICollection<EventType> GetSupportedEvents() => new[] { EventType.RENDER_TEXT };
     }
 
-    public void Dispose() => _doc.Close();
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _doc.Close();
+        _stream.Dispose();
+    }
 }
