@@ -61,7 +61,10 @@ public sealed class VerificationCsv
                     $"Non-standard CSV header at lane {k}: expected Kolom_{k},pdf_{k},omschrijving_{k}.");
         }
 
-        var rows = records.Skip(1).Where(r => r.Any(f => f.Length > 0)).ToList();
+        // Row r = page r: only trailing blank lines (editor/CRLF leftovers) are dropped; a blank row in the
+        // middle stays a row so every later row keeps its page.
+        var rows = records.Skip(1).ToList();
+        while (rows.Count > 0 && rows[^1].All(f => string.IsNullOrWhiteSpace(f))) rows.RemoveAt(rows.Count - 1);
         return new VerificationCsv(lanes, rows);
     }
 

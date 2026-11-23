@@ -44,4 +44,24 @@ public class VerificationCsvTests
         var ex = Assert.Throws<InvalidDataException>(() => VerificationCsv.Load(Write("Code,File\n1,a.pdf\n")));
         Assert.Contains("Kolom_1", ex.Message);
     }
+
+    private const string Header = "Kolom_1,pdf_1,omschrijving_1\n";
+
+    [Fact]
+    public void Load_KeepsEmptyMiddleRow_SoRowEqualsPage()
+    {
+        var csv = VerificationCsv.Load(Write(Header + "A1,leeg.pdf,\n,,\nC3,leeg.pdf,\n"));
+        Assert.Equal(3, csv.RowCount);
+        Assert.Equal("A1", csv.Value(1, 1));
+        Assert.Equal("", csv.Value(2, 1));
+        Assert.Equal("C3", csv.Value(3, 1));
+    }
+
+    [Fact]
+    public void Load_DropsTrailingEmptyAndWhitespaceLines()
+    {
+        var csv = VerificationCsv.Load(Write(Header + "A1,leeg.pdf,\r\nB2,leeg.pdf,\r\n\r\n,,\r\n   \r\n"));
+        Assert.Equal(2, csv.RowCount);
+        Assert.Equal("B2", csv.Value(2, 1));
+    }
 }

@@ -650,4 +650,21 @@ public class CsvVerifierTests
         Assert.Equal(expected == VerificationOutcome.Passed ? rowsWithIt : 0, report.IgnoredMisreads);
         Assert.Equal(expected == VerificationOutcome.Passed ? 0 : rowsWithIt, report.Lanes[0].Wrong);
     }
+
+    [Fact]
+    public void EmptyMiddleCsvRow_IsFlaggedWithoutCrashing()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"verif-{Guid.NewGuid():N}.csv");
+        File.WriteAllText(path, "Kolom_1,pdf_1,omschrijving_1\n" +
+            $"{V(1, 1)},leeg.pdf,\n,,\n{V(3, 1)},leeg.pdf,\n");
+        var csv = VerificationCsv.Load(path);
+        var pages = new FakePages(3, (p, _) => Page(p, 1));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Full, Options);
+
+        Assert.Equal(3, report.CsvRows);
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Contains(report.Examples, e => e.Row == 2 && e.Expected == "" && e.Kind == "wrong");
+        Assert.DoesNotContain(report.Examples, e => e.Row is 1 or 3 && e.Kind == "wrong");
+    }
 }
