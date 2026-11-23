@@ -40,5 +40,28 @@ public static class CermBrowser
             .ToList();
     }
 
+    /// <summary>
+    /// Canonical full path of an operator-chosen CSV (absolute, or relative to <paramref name="cermRoot"/>),
+    /// or null when it lies outside the root or is not a .csv file. Existence is not checked here.
+    /// </summary>
+    public static string? ResolveCsvPath(string cermRoot, string csvPath)
+    {
+        if (string.IsNullOrWhiteSpace(cermRoot) || string.IsNullOrWhiteSpace(csvPath)) return null;
+        var root = Path.GetFullPath(cermRoot).TrimEnd(Path.DirectorySeparatorChar);
+        var rootWithSep = root + Path.DirectorySeparatorChar;
+        string full;
+        try
+        {
+            full = Path.GetFullPath(Path.Combine(rootWithSep, csvPath.Trim()));
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+        if (!full.StartsWith(rootWithSep, StringComparison.Ordinal)) return null;
+        if (!full.EndsWith(".csv", StringComparison.OrdinalIgnoreCase)) return null;
+        return full;
+    }
+
     private static string Join(string rel, string name) => rel.Length == 0 ? name : rel + "/" + name;
 }

@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
 namespace ConsoleApp1_vdp_sheetbuilder.Models
 {
@@ -13,6 +14,12 @@ namespace ConsoleApp1_vdp_sheetbuilder.Models
         [Required]
         [RegularExpression("^(Norm|Rev)$", ErrorMessage = "Order must be either 'Norm' or 'Rev'")]
         public string Order { get; set; } = "Rev";
+
+        /// <summary>CSV to verify against: absolute, or relative to Verification:CermRoot. Must lie inside CermRoot.</summary>
+        public string? CsvPath { get; set; }
+
+        /// <summary>Check mode for this job; null means Verification:DefaultMode.</summary>
+        public VerificationMode? VerificationMode { get; set; }
 
         public bool ReverseOrder => Order.Equals("Rev", StringComparison.OrdinalIgnoreCase);
     }

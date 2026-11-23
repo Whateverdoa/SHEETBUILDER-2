@@ -54,6 +54,8 @@ builder.Services.Configure<ConsoleApp1_vdp_sheetbuilder.Services.Verification.Ve
     builder.Configuration.GetSection("Verification"));
 builder.Services.AddScoped<ConsoleApp1_vdp_sheetbuilder.Services.Verification.IJobVerificationStore,
     ConsoleApp1_vdp_sheetbuilder.Services.Verification.JobVerificationStore>();
+builder.Services.AddSingleton<ConsoleApp1_vdp_sheetbuilder.Services.Verification.IPageInspectorFactory,
+    ConsoleApp1_vdp_sheetbuilder.Services.Verification.PdfPageInspectorFactory>();
 
 // Configure reporting options
 builder.Services.Configure<ReportingOptions>(builder.Configuration.GetSection("Reporting"));

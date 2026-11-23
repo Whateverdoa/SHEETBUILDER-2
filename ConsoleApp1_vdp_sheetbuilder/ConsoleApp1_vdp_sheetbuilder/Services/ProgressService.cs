@@ -10,6 +10,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         void UpdateProgress(string jobId, ProcessingProgress progress);
         void UpdateStage(string jobId, ProcessingStage stage, string operation = "");
         void CompleteJob(string jobId, PdfProcessingResponse result);
+        /// <summary>Ends a job whose sheets were produced but whose CSV check blocked it (stage VerificationFailed).</summary>
+        void BlockJob(string jobId, PdfProcessingResponse result);
         void FailJob(string jobId, string errorMessage);
         JobStatus? GetJobStatus(string jobId);
         IAsyncEnumerable<ProcessingProgress> SubscribeToProgress(string jobId, CancellationToken cancellationToken);
@@ -114,6 +116,27 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             _ = _jobHistoryService?.CompleteJobAsync(jobId, result);
         }
 
+        public void BlockJob(string jobId, PdfProcessingResponse result)
+        {
+            if (!_jobs.TryGetValue(jobId, out var job)) return;
+
+            job.Stage = ProcessingStage.VerificationFailed;
+            job.EndTime = DateTime.UtcNow;
+            job.Result = result;
+
+            var progress = job.Progress ?? new ProcessingProgress { JobId = jobId };
+            progress.Stage = nameof(ProcessingStage.VerificationFailed);
+            progress.PercentageComplete = 100;
+            progress.CurrentOperation = result.Verification?.Headline ?? "Verification failed";
+
+            UpdateProgress(jobId, progress);
+
+            _logger.LogWarning("⛔ Job {JobId} blocked by verification: {Headline}", jobId, result.Verification?.Headline);
+
+            // The sheets were produced; job history records the processing, JobVerification the block.
+            _ = _jobHistoryService?.CompleteJobAsync(jobId, result);
+        }
+
         public void FailJob(string jobId, string errorMessage)
         {
             if (!_jobs.TryGetValue(jobId, out var job)) return;
@@ -192,13 +215,16 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
 
                     // Check if job is completed
                     if (_jobs.TryGetValue(jobId, out var job) &&
-                        (job.Stage == ProcessingStage.Completed || job.Stage == ProcessingStage.Failed))
+                        IsFinal(job.Stage))
                     {
                         break;
                     }
                 }
             }
         }
+
+        public static bool IsFinal(ProcessingStage stage) =>
+            stage is ProcessingStage.Completed or ProcessingStage.Failed or ProcessingStage.VerificationFailed;
 
         public void CleanupOldJobs()
         {

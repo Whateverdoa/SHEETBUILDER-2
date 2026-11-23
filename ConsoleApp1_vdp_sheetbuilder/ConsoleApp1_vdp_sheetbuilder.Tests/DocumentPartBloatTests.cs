@@ -10,6 +10,8 @@ using iText.Kernel.Pdf.Canvas;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
 namespace ConsoleApp1_vdp_sheetbuilder.Tests;
 
@@ -38,11 +40,13 @@ public sealed class DocumentPartBloatTests : IDisposable
         var sourcePath = Path.Combine(_workDir, "vdp-source.pdf");
         CreatePdfWithDocumentParts(sourcePath, SourcePageCount);
 
-        var service = new PdfProcessingService(new TestWebHostEnvironment(), new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance);
+        var service = new PdfProcessingService(new TestWebHostEnvironment(), new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance,
+            new PdfPageInspectorFactory(), new NullVerificationStore(), Options.Create(new VerificationOptions()));
         var progress = new ProgressService(NullLogger<ProgressService>.Instance);
         var jobId = progress.CreateJob();
 
-        var result = await service.ProcessPdfWithProgressFromPath(sourcePath, "vdp-source.pdf", rotation, order, jobId, progress);
+        var result = await service.ProcessPdfWithProgressFromPath(sourcePath, "vdp-source.pdf", rotation, order, jobId, progress,
+            csvPath: null, VerificationMode.Off);
 
         Assert.True(result.Success, result.Message);
         var outputPath = Path.Combine(_workDir, $"vdp-source_A{rotation}_{order.ToUpper()}.pdf");
@@ -95,6 +99,14 @@ public sealed class DocumentPartBloatTests : IDisposable
         root.Put(PdfName.Type, new PdfName("DPartRoot"));
         root.Put(new PdfName("DPartRootNode"), parentNode);
         pdf.GetCatalog().Put(new PdfName("DPartRoot"), root);
+    }
+
+    private sealed class NullVerificationStore : IJobVerificationStore
+    {
+        public Task SaveAsync(string jobId, string? csvPath, string outputFileName, VerificationReport report) => Task.CompletedTask;
+        public Task<Data.Entities.JobVerificationEntity?> GetByJobAsync(string jobId) => Task.FromResult<Data.Entities.JobVerificationEntity?>(null);
+        public Task<Data.Entities.JobVerificationEntity?> GetByOutputFileAsync(string outputFileName) => Task.FromResult<Data.Entities.JobVerificationEntity?>(null);
+        public Task<bool> OverrideAsync(string jobId, string reason) => Task.FromResult(false);
     }
 
     private sealed class TestWebHostEnvironment : IWebHostEnvironment

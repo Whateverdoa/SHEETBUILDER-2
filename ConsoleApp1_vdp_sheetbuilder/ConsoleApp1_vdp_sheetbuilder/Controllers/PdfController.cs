@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.Mvc;
 using ConsoleApp1_vdp_sheetbuilder.Models;
 using ConsoleApp1_vdp_sheetbuilder.Services;
+using ConsoleApp1_vdp_sheetbuilder.Services.Verification;
+using Microsoft.Extensions.Options;
 using System.Text.Json;
 using System.Text;
 using System.IO;
@@ -18,6 +20,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
         private readonly IJobHistoryService _jobHistoryService;
         private readonly ILogger<PdfController> _logger;
         private readonly IWebHostEnvironment _environment;
+        private readonly IServiceScopeFactory _scopeFactory;
+        private readonly VerificationOptions _verification;
 
         public PdfController(
             IPdfProcessingService pdfProcessingService,
@@ -25,7 +29,9 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
             IUploadReliabilityService uploadReliabilityService,
             IJobHistoryService jobHistoryService,
             ILogger<PdfController> logger,
-            IWebHostEnvironment environment)
+            IWebHostEnvironment environment,
+            IServiceScopeFactory scopeFactory,
+            IOptions<VerificationOptions> verification)
         {
             _pdfProcessingService = pdfProcessingService;
             _progressService = progressService;
@@ -33,6 +39,22 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
             _jobHistoryService = jobHistoryService;
             _logger = logger;
             _environment = environment;
+            _scopeFactory = scopeFactory;
+            _verification = verification.Value;
+        }
+
+        /// <summary>
+        /// Resolves the request's check mode (default from config) and CSV path. The CSV path must resolve inside
+        /// CermRoot and end in .csv; otherwise an error message is returned (the caller answers 400).
+        /// </summary>
+        private string? ResolveVerification(PdfProcessingRequest request, out string? csvPath, out VerificationMode mode)
+        {
+            mode = request.VerificationMode ?? _verification.DefaultMode;
+            csvPath = null;
+            if (string.IsNullOrWhiteSpace(request.CsvPath)) return null;
+
+            csvPath = CermBrowser.ResolveCsvPath(_verification.CermRoot, request.CsvPath);
+            return csvPath == null ? "CSV path must be a .csv file inside the Cerm folder" : null;
         }
 
         /// <summary>
@@ -84,13 +106,21 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     });
                 }
 
-                _logger.LogInformation("Processing PDF: {FileName} ({SizeMB:F1}MB), Rotation: {Rotation}, Order: {Order}",
-                    request.PdfFile.FileName, fileLengthBytes / 1024.0 / 1024.0, request.RotationAngle, request.Order);
+                var csvError = ResolveVerification(request, out var csvPath, out var mode);
+                if (csvError != null)
+                {
+                    return BadRequest(new PdfProcessingResponse { Success = false, Message = csvError });
+                }
+
+                _logger.LogInformation("Processing PDF: {FileName} ({SizeMB:F1}MB), Rotation: {Rotation}, Order: {Order}, Verification: {Mode}",
+                    request.PdfFile.FileName, fileLengthBytes / 1024.0 / 1024.0, request.RotationAngle, request.Order, mode);
 
                 var result = await _pdfProcessingService.ProcessPdfAsync(
                     request.PdfFile,
                     request.RotationAngle,
-                    request.Order);
+                    request.Order,
+                    csvPath,
+                    mode);
 
                 if (result.Success)
                 {
@@ -135,11 +165,19 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     return BadRequest(new { success = false, message = "File must be a PDF" });
                 }
 
+                var csvError = ResolveVerification(request, out var csvPath, out var mode);
+                if (csvError != null)
+                {
+                    return BadRequest(new { success = false, message = csvError });
+                }
+
                 fingerprint = UploadFingerprint.From(
                     request.PdfFile.FileName,
                     request.PdfFile.Length,
                     request.RotationAngle,
-                    request.Order);
+                    request.Order,
+                    csvPath,
+                    mode);
 
                 var registration = _uploadReliabilityService.RegisterOrResolveJob(fingerprint.Value, () => _progressService.CreateJob());
 
@@ -158,13 +196,23 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
 
                 if (registration.State == JobRegistrationState.DuplicateCompleted && registration.CompletedResult != null)
                 {
+                    var cached = registration.CompletedResult;
+                    var stage = ProcessingStage.Completed;
+                    if (cached.DownloadLocked || cached.Verification?.Outcome == VerificationOutcome.Blocked)
+                    {
+                        // Never hand back a blocked result as complete; the lock follows the stored record
+                        // (an override made since then unlocks it, and is never overwritten here).
+                        stage = ProcessingStage.VerificationFailed;
+                        cached.DownloadLocked = await IsStillLockedAsync(registration.JobId);
+                    }
+
                     return Ok(new
                     {
                         success = true,
                         jobId = registration.JobId,
                         duplicateOf = true,
-                        stage = ProcessingStage.Completed.ToString(),
-                        result = registration.CompletedResult
+                        stage = stage.ToString(),
+                        result = cached
                     });
                 }
 
@@ -211,15 +259,38 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 {
                     try
                     {
-                        var result = await _pdfProcessingService.ProcessPdfWithProgressFromPath(
+                        // The request scope is gone by now: scoped services (DbContext) come from a fresh scope.
+                        using var scope = _scopeFactory.CreateScope();
+                        var processing = scope.ServiceProvider.GetRequiredService<IPdfProcessingService>();
+                        var result = await processing.ProcessPdfWithProgressFromPath(
                             sourceFilePath,
                             originalFileName,
                             rotationAngle,
                             order,
                             jobId,
-                            _progressService);
+                            _progressService,
+                            csvPath,
+                            mode);
 
-                        _progressService.CompleteJob(jobId, result);
+                        if (!result.Success)
+                        {
+                            // The service already reported the failure; do not overwrite it with Completed or cache it.
+                            _progressService.FailJob(jobId, result.Message ?? "Processing failed");
+                            if (fingerprint.HasValue)
+                            {
+                                _uploadReliabilityService.MarkJobFailed(fingerprint.Value, jobId, result.Message);
+                            }
+                            return;
+                        }
+
+                        if (result.DownloadLocked)
+                        {
+                            _progressService.BlockJob(jobId, result);
+                        }
+                        else
+                        {
+                            _progressService.CompleteJob(jobId, result);
+                        }
                         if (fingerprint.HasValue)
                         {
                             _uploadReliabilityService.MarkJobCompleted(fingerprint.Value, jobId, result);
@@ -247,6 +318,21 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
 
                 _logger.LogError(ex, "Error starting PDF processing with progress");
                 return StatusCode(500, new { success = false, message = "Failed to start processing" });
+            }
+        }
+
+        private async Task<bool> IsStillLockedAsync(string jobId)
+        {
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var stored = await scope.ServiceProvider.GetRequiredService<IJobVerificationStore>().GetByJobAsync(jobId);
+                return stored?.OverrideAt == null;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Could not read verification record for job {JobId}; keeping it locked", jobId);
+                return true;
             }
         }
 
@@ -282,7 +368,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     await Response.Body.FlushAsync(cancellationToken);
 
                     // Check if processing is complete
-                    if (progress.Stage == "Completed" || progress.Stage == "Failed")
+                    if (Enum.TryParse<ProcessingStage>(progress.Stage, out var stage) && ProgressService.IsFinal(stage))
                     {
                         break;
                     }

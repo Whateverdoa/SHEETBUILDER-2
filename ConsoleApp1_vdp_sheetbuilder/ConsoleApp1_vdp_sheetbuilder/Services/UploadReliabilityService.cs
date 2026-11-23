@@ -180,7 +180,10 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 DownloadUrl = source.DownloadUrl,
                 ProcessingTimeSpan = source.ProcessingTimeSpan,
                 InputPages = source.InputPages,
-                OutputPages = source.OutputPages
+                OutputPages = source.OutputPages,
+                JobId = source.JobId,
+                Verification = source.Verification,
+                DownloadLocked = source.DownloadLocked
             };
         }
 

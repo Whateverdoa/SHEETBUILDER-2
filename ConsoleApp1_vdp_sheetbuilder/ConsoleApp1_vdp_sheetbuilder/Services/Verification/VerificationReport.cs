@@ -1,5 +1,6 @@
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
+[System.Text.Json.Serialization.JsonConverter(typeof(System.Text.Json.Serialization.JsonStringEnumConverter))]
 public enum VerificationOutcome { Passed, PassedWithWarnings, Blocked, NotChecked }
 
 /// <summary>
