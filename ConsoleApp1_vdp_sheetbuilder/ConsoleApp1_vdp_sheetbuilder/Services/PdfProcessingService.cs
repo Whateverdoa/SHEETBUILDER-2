@@ -53,7 +53,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         {
             var uploadsDir = Path.Combine(_environment.WebRootPath, "uploads");
             Directory.CreateDirectory(uploadsDir);
-            var sourceFilePath = Path.Combine(uploadsDir, $"{Guid.NewGuid()}_{pdfFile.FileName}");
+            var sourceFilePath = UploadPaths.ForUpload(uploadsDir, pdfFile.FileName);
             using var stream = new FileStream(sourceFilePath, FileMode.Create, FileAccess.Write);
             await pdfFile.CopyToAsync(stream);
             return sourceFilePath;

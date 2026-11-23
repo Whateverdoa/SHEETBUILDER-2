@@ -187,7 +187,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     var uploadsDir = Path.Combine(_environment.WebRootPath, "uploads");
                     Directory.CreateDirectory(uploadsDir);
 
-                    sourceFilePath = Path.Combine(uploadsDir, $"{Guid.NewGuid()}_{request.PdfFile.FileName}");
+                    sourceFilePath = UploadPaths.ForUpload(uploadsDir, request.PdfFile.FileName);
                     using (var fileStream = new FileStream(sourceFilePath, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
                         await request.PdfFile.CopyToAsync(fileStream);

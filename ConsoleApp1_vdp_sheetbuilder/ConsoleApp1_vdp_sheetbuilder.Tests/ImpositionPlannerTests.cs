@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using ConsoleApp1_vdp_sheetbuilder.Services.Imposition;
 
@@ -61,6 +62,26 @@ public sealed class ImpositionPlannerTests
 
         Assert.Equal(new[] { 6, 1 }, forward.Sheets.Select(s => s.Placements.Count));
         Assert.Equal(new[] { 1, 6 }, reversed.Sheets.Select(s => s.Placements.Count));
+    }
+
+    [Fact]
+    public void PageTallerThanSheet_IsRejected_InsteadOfLoopingForever()
+    {
+        var pages = Labels(2).Append(new PageBox(100 * Mm, 1200 * Mm)).ToArray();
+
+        var ex = Assert.Throws<InvalidOperationException>(() => ImpositionPlanner.Create(pages, 0, false));
+        Assert.Contains("Page 3", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(-10f)]
+    [InlineData(float.NaN)]
+    public void NonPositivePageHeight_IsRejected(float height)
+    {
+        var pages = new[] { new PageBox(100 * Mm, height) };
+
+        Assert.Throws<InvalidOperationException>(() => ImpositionPlanner.Create(pages, 0, false));
     }
 
     [Fact]

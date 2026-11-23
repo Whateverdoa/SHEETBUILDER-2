@@ -18,6 +18,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services.Imposition
         public static ImpositionPlan Create(IReadOnlyList<PageBox> sourcePages, int rotationAngle, bool reverseOrder)
         {
             int total = sourcePages.Count;
+            ValidatePageSizes(sourcePages);
 
             // Imposition order: source page numbers (1-based) in the order they are placed.
             var pageNumbers = new int[total];
@@ -51,6 +52,27 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services.Imposition
             }
 
             return new ImpositionPlan(sheets, rotationAngle);
+        }
+
+        /// <summary>
+        /// A page that cannot fit on any sheet would otherwise produce empty sheets forever
+        /// (the loop never advances). Reject such input with a message the operator can act on.
+        /// </summary>
+        private static void ValidatePageSizes(IReadOnlyList<PageBox> pages)
+        {
+            for (int i = 0; i < pages.Count; i++)
+            {
+                var (width, height) = (pages[i].Width, pages[i].Height);
+                if (!float.IsFinite(width) || !float.IsFinite(height) || width <= 0 || height <= 0)
+                {
+                    throw new InvalidOperationException($"Page {i + 1} has an invalid size ({width} x {height} pt).");
+                }
+                if (height > MaxSheetHeight + Epsilon)
+                {
+                    throw new InvalidOperationException(
+                        $"Page {i + 1} is {height * 25.4 / 72:F1}mm high; the maximum sheet height is {MaxSheetHeight * 25.4 / 72:F0}mm.");
+                }
+            }
         }
 
         private static int CountPagesThatFit(PageBox[] boxes, int start, float maxHeight, out float totalHeight)
