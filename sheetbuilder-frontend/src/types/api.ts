@@ -1,17 +1,83 @@
+export type VerificationMode = 'Off' | 'Quick' | 'Full'
+
+export type VerificationOutcome = 'Passed' | 'PassedWithWarnings' | 'Blocked' | 'NotChecked'
+
 export interface PdfProcessingRequest {
   pdfFile: File
   rotationAngle: number
   order: 'Norm' | 'Rev'
+  /** CSV to check against: absolute (from locate) or relative to the Cerm root (from browse). */
+  csvPath?: string
+  verificationMode?: VerificationMode
+}
+
+export interface LaneReport {
+  lane: number
+  ok: number
+  wrong: number
+  notRead: number
+  textWrong: number
+  textNotRead: number
+  containsColumn: string | null
+  summary: string
+}
+
+export interface VerificationExample {
+  row: number
+  lane: number
+  expected: string
+  actual: string | null
+  kind: 'wrong' | 'not-read' | 'text-wrong' | 'text-not-read'
+}
+
+export interface VerificationReport {
+  outcome: VerificationOutcome
+  headline: string
+  mode: VerificationMode
+  csvRows: number
+  pdfPages: number
+  rowsChecked: number
+  lanes: LaneReport[]
+  examples: VerificationExample[]
+  staticBarcodes: unknown[]
+}
+
+export interface CsvLookupResult {
+  status: 'found' | 'ambiguous' | 'not-found'
+  /** Absolute path on the server; send it back unchanged as csvPath. */
+  csvPath: string | null
+  /** Paths relative to the Cerm root. */
+  candidates: string[]
+  /** Folder (relative to the Cerm root) to start the picker in. */
+  nearestFolder: string | null
+  message: string
+}
+
+export interface CermEntry {
+  name: string
+  relativePath: string
+  isFolder: boolean
+}
+
+export interface OverrideVerificationResponse {
+  success: boolean
+  downloadLocked: boolean
+  downloadUrl: string
 }
 
 export interface PdfProcessingResponse {
   success: boolean
   message?: string
   outputFileName?: string
-  downloadUrl?: string
+  downloadUrl?: string | null
   processingTime: string
   inputPages: number
   outputPages: number
+  jobId?: string
+  /** Null only when processing failed before verification ran. */
+  verification?: VerificationReport | null
+  /** True while a Blocked job has no override; downloadUrl is then absent. */
+  downloadLocked?: boolean
 }
 
 export interface HealthResponse {

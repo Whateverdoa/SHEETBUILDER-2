@@ -7,6 +7,9 @@ import type {
   ProcessingProgressEvent,
   JobStatusResponse,
   StartProcessingResponse,
+  CsvLookupResult,
+  CermEntry,
+  OverrideVerificationResponse,
 } from '../types'
 
 export class ApiError extends Error {
@@ -48,6 +51,12 @@ type ProgressHandler = (progress: UploadProgress | ChunkProgress) => void
 type ErrorResponseBody = { message?: string; title?: string }
 
 const ONE_HOUR_MS = 60 * 60 * 1000
+
+/**
+ * Stages after which a job will not change any more. VerificationFailed means the sheets were made but the
+ * CSV check blocked the download; the job's result (with downloadLocked) is still returned to the caller.
+ */
+const RESULT_STAGES = new Set(['Completed', 'VerificationFailed'])
 
 export class ApiClient {
   private baseUrl: string
@@ -163,6 +172,24 @@ export class ApiClient {
     return this.get<HealthResponse>('/api/pdf/health')
   }
 
+  /** Finds the CSV a VDP file was made from, by its file name. Can take ~20 s when the Cerm index is cold. */
+  async locateCsv(fileName: string): Promise<CsvLookupResult> {
+    return this.get<CsvLookupResult>(`/api/verification/locate?fileName=${encodeURIComponent(fileName)}`)
+  }
+
+  /** Lists folders and CSV files in a folder relative to the Cerm root ('' = root). */
+  async browseCerm(path: string): Promise<CermEntry[]> {
+    return this.get<CermEntry[]>(`/api/verification/browse?path=${encodeURIComponent(path)}`)
+  }
+
+  /** Unlocks the download of a blocked job; the backend requires a reason of at least 10 trimmed characters. */
+  async overrideVerification(jobId: string, reason: string): Promise<OverrideVerificationResponse> {
+    return this.post<OverrideVerificationResponse>(
+      `/api/verification/${encodeURIComponent(jobId)}/override`,
+      { reason }
+    )
+  }
+
   async processPdf(
     request: PdfProcessingRequest,
     onUploadProgress?: ProgressHandler
@@ -196,6 +223,12 @@ export class ApiClient {
     formData.append('pdfFile', request.pdfFile)
     formData.append('rotationAngle', request.rotationAngle.toString())
     formData.append('order', request.order)
+    if (request.csvPath) {
+      formData.append('csvPath', request.csvPath)
+    }
+    if (request.verificationMode) {
+      formData.append('verificationMode', request.verificationMode)
+    }
 
     onUploadProgress?.({
       loaded: 0,
@@ -385,7 +418,7 @@ export class ApiClient {
             onProgress?.(this.toUploadProgress(status.progress))
           }
 
-          if (status.stage === 'Completed' && status.result) {
+          if (RESULT_STAGES.has(status.stage) && status.result) {
             finalizeSuccess(status.result)
             return
           }
@@ -415,7 +448,7 @@ export class ApiClient {
               const payload = JSON.parse(event.data) as ProcessingProgressEvent
               onProgress?.(this.toUploadProgress(payload))
 
-              if (payload.stage === 'Completed') {
+              if (RESULT_STAGES.has(payload.stage)) {
                 const status = await this.getJobStatus(jobId)
                 if (status.result) {
                   finalizeSuccess(status.result)
@@ -483,7 +516,7 @@ export class ApiClient {
         throw new ApiError(status.error ?? 'Processing failed')
       }
 
-      if (status.stage === 'Completed' && status.result) {
+      if (RESULT_STAGES.has(status.stage) && status.result) {
         this.setPersistedJob(fingerprint, {
           jobId: persisted.jobId,
           status: 'completed',
@@ -549,6 +582,8 @@ export class ApiClient {
       (request.pdfFile.lastModified ?? 0).toString(),
       request.rotationAngle.toString(),
       request.order,
+      request.verificationMode ?? '',
+      request.csvPath ?? '',
     ]
 
     return parts.join('|')
@@ -642,6 +677,10 @@ export class ApiClient {
         return 'processing'
       case 'Finalizing':
         return 'finalizing'
+      case 'Verifying':
+        return 'verifying'
+      case 'VerificationFailed':
+        return 'blocked'
       case 'Completed':
         return 'completed'
       case 'Failed':
@@ -668,6 +707,10 @@ export class ApiClient {
         return 'Optimizing output...'
       case 'Finalizing':
         return 'Finalizing output...'
+      case 'Verifying':
+        return 'Checking barcodes against CSV...'
+      case 'VerificationFailed':
+        return 'Blocked by CSV check'
       case 'Completed':
         return 'Processing complete'
       case 'Failed':

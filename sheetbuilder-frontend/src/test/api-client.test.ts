@@ -286,4 +286,238 @@ describe('ApiClient Upload', () => {
       await expect(apiClient.processPdf(request, progressCallback)).rejects.toThrow('Processing failed')
     })
   })
+  describe('CSV verification', () => {
+    const jsonResponse = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+
+    const createRequest = (extra: Partial<PdfProcessingRequest> = {}): PdfProcessingRequest => ({
+      pdfFile: new File(['pdf content'], '916202_612503 VDP_1-vdp.pdf', {
+        type: 'application/pdf',
+        lastModified: 1700000000000,
+      }),
+      rotationAngle: 180,
+      order: 'Rev',
+      ...extra,
+    })
+
+    const blockedResult: PdfProcessingResponse = {
+      success: true,
+      message: 'Done',
+      outputFileName: 'out.pdf',
+      downloadUrl: undefined,
+      processingTime: '00:00:05',
+      inputPages: 4,
+      outputPages: 1,
+      jobId: 'job-blocked',
+      downloadLocked: true,
+      verification: {
+        outcome: 'Blocked',
+        headline: 'Lane 2: barcode contains Kolom_1, expected Kolom_2',
+        mode: 'Quick',
+        csvRows: 4,
+        pdfPages: 4,
+        rowsChecked: 4,
+        lanes: [],
+        examples: [],
+        staticBarcodes: [],
+      },
+    }
+
+    it('locateCsv asks the backend with the encoded file name', async () => {
+      const body = {
+        status: 'found',
+        csvPath: '/Volumes/Cerm/VDP/Klant/F/916202 job/csv/916202_612503 VDP_1.csv',
+        candidates: ['Klant/F/916202 job/csv/916202_612503 VDP_1.csv'],
+        nearestFolder: null,
+        message: 'CSV found.',
+      }
+      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(jsonResponse(body))
+
+      const result = await apiClient.locateCsv('916202 VDP_1 & co.pdf')
+
+      expect(fetchSpy.mock.calls[0][0]).toBe(
+        'http://localhost:5000/api/verification/locate?fileName=916202%20VDP_1%20%26%20co.pdf'
+      )
+      expect(result).toEqual(body)
+    })
+
+    it('browseCerm lists a folder relative to the Cerm root', async () => {
+      const entries = [
+        { name: 'csv', relativePath: 'Klant/F/job/csv', isFolder: true },
+        { name: 'a.csv', relativePath: 'Klant/F/job/a.csv', isFolder: false },
+      ]
+      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(jsonResponse(entries))
+
+      const result = await apiClient.browseCerm('Klant/F/job')
+
+      expect(fetchSpy.mock.calls[0][0]).toBe(
+        'http://localhost:5000/api/verification/browse?path=Klant%2FF%2Fjob'
+      )
+      expect(result).toEqual(entries)
+    })
+
+    it('browseCerm surfaces the backend message on a slow share (504)', async () => {
+      vi.spyOn(global, 'fetch').mockResolvedValue(
+        jsonResponse({ message: 'The Cerm folder did not answer in time; try again.' }, 504)
+      )
+
+      await expect(apiClient.browseCerm('')).rejects.toMatchObject({
+        status: 504,
+        message: 'The Cerm folder did not answer in time; try again.',
+      })
+    })
+
+    it('overrideVerification posts the reason and returns the download url', async () => {
+      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(
+        jsonResponse({ success: true, downloadLocked: false, downloadUrl: '/api/pdf/jobs/job-1/download' })
+      )
+
+      const result = await apiClient.overrideVerification('job-1', 'Checked by hand - Mike')
+
+      const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit]
+      expect(url).toBe('http://localhost:5000/api/verification/job-1/override')
+      expect(init.method).toBe('POST')
+      expect(JSON.parse(init.body as string)).toEqual({ reason: 'Checked by hand - Mike' })
+      expect(result.downloadUrl).toBe('/api/pdf/jobs/job-1/download')
+    })
+
+    it('overrideVerification rejects with the backend message on 409', async () => {
+      vi.spyOn(global, 'fetch').mockResolvedValue(
+        jsonResponse({ message: 'This job has already been overridden.' }, 409)
+      )
+
+      await expect(apiClient.overrideVerification('job-1', 'Checked by hand - Mike')).rejects.toMatchObject({
+        status: 409,
+        message: 'This job has already been overridden.',
+      })
+    })
+
+    it('appends csvPath and verificationMode to the upload form data', async () => {
+      const request = createRequest({ csvPath: 'Klant/F/job/csv/x VDP_1.csv', verificationMode: 'Full' })
+      const startSpy = vi
+        .spyOn(internalClient, 'startProgressUpload')
+        .mockResolvedValue({ success: true, jobId: 'job-1', result: blockedResult } as StartProcessingResponse)
+
+      await apiClient.processPdf(request, progressCallback)
+
+      const formData = startSpy.mock.calls[0][1]
+      expect(formData.get('csvPath')).toBe('Klant/F/job/csv/x VDP_1.csv')
+      expect(formData.get('verificationMode')).toBe('Full')
+      expect(formData.get('rotationAngle')).toBe('180')
+    })
+
+    it('omits csvPath when no CSV was chosen but still sends the mode', async () => {
+      const request = createRequest({ verificationMode: 'Quick' })
+      const startSpy = vi
+        .spyOn(internalClient, 'startProgressUpload')
+        .mockResolvedValue({ success: true, jobId: 'job-1', result: blockedResult } as StartProcessingResponse)
+
+      await apiClient.processPdf(request, progressCallback)
+
+      const formData = startSpy.mock.calls[0][1]
+      expect(formData.has('csvPath')).toBe(false)
+      expect(formData.get('verificationMode')).toBe('Quick')
+    })
+
+    it('fingerprint differs by CSV and mode, so a resumed job is never one with another check', () => {
+      const base = internalClient.computeFingerprint(createRequest({ verificationMode: 'Quick' }))
+      expect(internalClient.computeFingerprint(createRequest({ verificationMode: 'Full' }))).not.toBe(base)
+      expect(
+        internalClient.computeFingerprint(createRequest({ verificationMode: 'Quick', csvPath: 'a/b.csv' }))
+      ).not.toBe(base)
+    })
+
+    it('treats VerificationFailed as a terminal stage when polling', async () => {
+      vi.spyOn(internalClient, 'getJobStatus').mockResolvedValue({
+        success: true,
+        jobId: 'job-blocked',
+        stage: 'VerificationFailed',
+        startTime: new Date().toISOString(),
+        result: blockedResult,
+      })
+
+      const originalEventSource = (globalThis as { EventSource?: unknown }).EventSource
+      ;(globalThis as { EventSource?: unknown }).EventSource = undefined
+      try {
+        const result = await internalClient.waitForJobCompletion('job-blocked', {})
+        expect(result).toEqual(blockedResult)
+      } finally {
+        ;(globalThis as { EventSource?: unknown }).EventSource = originalEventSource
+      }
+    })
+
+    it('treats VerificationFailed as a terminal stage on the SSE stream', async () => {
+      class FakeEventSource {
+        static last: FakeEventSource | null = null
+        onmessage: ((event: { data: string }) => void) | null = null
+        onerror: (() => void) | null = null
+        closed = false
+        constructor() {
+          FakeEventSource.last = this
+        }
+        close() {
+          this.closed = true
+        }
+      }
+      const originalEventSource = (globalThis as { EventSource?: unknown }).EventSource
+      ;(globalThis as { EventSource?: unknown }).EventSource = FakeEventSource
+
+      vi.spyOn(internalClient, 'getJobStatus').mockResolvedValue({
+        success: true,
+        jobId: 'job-blocked',
+        stage: 'VerificationFailed',
+        startTime: new Date().toISOString(),
+        result: blockedResult,
+      })
+
+      try {
+        const pending = internalClient.waitForJobCompletion('job-blocked', { onProgress: progressCallback })
+        FakeEventSource.last!.onmessage!({
+          data: JSON.stringify({
+            jobId: 'job-blocked',
+            stage: 'VerificationFailed',
+            currentPage: 4,
+            totalPages: 4,
+            percentageComplete: 100,
+            pagesPerSecond: 0,
+            estimatedTimeRemaining: '',
+            elapsedTime: '',
+            currentOperation: 'Lane 2: barcode contains Kolom_1, expected Kolom_2',
+            performance: null,
+            timestamp: new Date().toISOString(),
+          }),
+        })
+
+        await expect(pending).resolves.toEqual(blockedResult)
+        expect(FakeEventSource.last!.closed).toBe(true)
+      } finally {
+        ;(globalThis as { EventSource?: unknown }).EventSource = originalEventSource
+      }
+    })
+
+    it('resumes a persisted job that ended VerificationFailed without waiting', async () => {
+      const request = createRequest({ verificationMode: 'Quick' })
+      const fingerprint = internalClient.computeFingerprint(request)
+      window.localStorage.setItem(
+        `sheetbuilder:job:${fingerprint}`,
+        JSON.stringify({ jobId: 'job-blocked', status: 'processing', updatedAt: Date.now() })
+      )
+      vi.spyOn(internalClient, 'getJobStatus').mockResolvedValue({
+        success: true,
+        jobId: 'job-blocked',
+        stage: 'VerificationFailed',
+        startTime: new Date().toISOString(),
+        result: blockedResult,
+      })
+      const waitSpy = vi.spyOn(internalClient, 'waitForJobCompletion')
+
+      const result = await apiClient.processPdf(request, progressCallback)
+
+      expect(waitSpy).not.toHaveBeenCalled()
+      expect(result).toEqual(blockedResult)
+    })
+  })
 })

@@ -1,0 +1,335 @@
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import type { ReactElement } from 'react'
+import { render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { apiClient, ApiError } from '../services/api-client'
+import { ProcessingForm } from '../components/features/ProcessingForm'
+import { ProcessingResults } from '../components/features/ProcessingResults'
+import { VerificationPanel } from '../components/features/VerificationPanel'
+import type {
+  CermEntry,
+  CsvLookupResult,
+  PdfProcessingRequest,
+  PdfProcessingResponse,
+  VerificationReport,
+} from '../types'
+
+const renderWithClient = (ui: ReactElement) => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  return render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>)
+}
+
+const report = (overrides: Partial<VerificationReport> = {}): VerificationReport => ({
+  outcome: 'Passed',
+  headline: 'All checked rows match the CSV',
+  mode: 'Quick',
+  csvRows: 40,
+  pdfPages: 40,
+  rowsChecked: 20,
+  lanes: [],
+  examples: [],
+  staticBarcodes: [],
+  ...overrides,
+})
+
+const response = (overrides: Partial<PdfProcessingResponse> = {}): PdfProcessingResponse => ({
+  success: true,
+  message: 'PDF processed',
+  outputFileName: '916202_VDP_1_A180_REV.pdf',
+  downloadUrl: '/api/pdf/jobs/job-1/download',
+  processingTime: '00:00:03.000',
+  inputPages: 40,
+  outputPages: 4,
+  jobId: 'job-1',
+  downloadLocked: false,
+  verification: report(),
+  ...overrides,
+})
+
+const blockedReport = report({
+  outcome: 'Blocked',
+  headline: 'Lane 2: barcode contains Kolom_1, expected Kolom_2',
+  lanes: [
+    {
+      lane: 1, ok: 20, wrong: 0, notRead: 0, textWrong: 0, textNotRead: 0,
+      containsColumn: null, summary: 'lane 1: 20/20 barcodes OK',
+    },
+    {
+      lane: 2, ok: 0, wrong: 20, notRead: 0, textWrong: 0, textNotRead: 0,
+      containsColumn: 'Kolom_1', summary: 'lane 2: 20/20 barcodes contain Kolom_1, expected Kolom_2',
+    },
+  ],
+  examples: Array.from({ length: 25 }, (_, i) => ({
+    row: i + 1,
+    lane: 2,
+    expected: `B${i + 1}`,
+    actual: `A${i + 1}`,
+    kind: 'wrong' as const,
+  })),
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  window.localStorage.clear()
+})
+
+describe('VerificationPanel', () => {
+  it('shows "Not checked against CSV" for NotChecked', () => {
+    render(
+      <VerificationPanel
+        verification={report({ outcome: 'NotChecked', headline: 'Not checked: no CSV chosen', mode: 'Quick' })}
+      />
+    )
+    expect(screen.getByText('Not checked against CSV')).toBeInTheDocument()
+    expect(screen.getByText('Not checked: no CSV chosen')).toBeInTheDocument()
+  })
+
+  it('shows "Not checked against CSV" when a successful result carries no report', () => {
+    render(<VerificationPanel verification={null} />)
+    expect(screen.getByText('Not checked against CSV')).toBeInTheDocument()
+  })
+
+  it('shows a warning with counts for PassedWithWarnings', () => {
+    render(
+      <VerificationPanel
+        verification={report({
+          outcome: 'PassedWithWarnings',
+          headline: 'Passed with 3 not read',
+          lanes: [
+            { lane: 1, ok: 18, wrong: 0, notRead: 2, textWrong: 0, textNotRead: 1, containsColumn: null, summary: 'lane 1: 18/20 OK, 2 not read' },
+          ],
+        })}
+      />
+    )
+    const panel = screen.getByTestId('verification-panel')
+    expect(panel).toHaveAttribute('data-outcome', 'PassedWithWarnings')
+    expect(panel.className).toMatch(/amber/)
+    expect(screen.getByText(/2 barcodes not read/)).toBeInTheDocument()
+    expect(screen.getByText(/1 printed number not read/)).toBeInTheDocument()
+    expect(screen.getByText('lane 1: 18/20 OK, 2 not read')).toBeInTheDocument()
+  })
+
+  it('shows up to 20 examples, collapsed until asked', async () => {
+    const user = userEvent.setup()
+    render(<VerificationPanel verification={blockedReport} />)
+
+    expect(screen.queryByText('B1')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /show 20 examples/i }))
+
+    expect(screen.getByText('B1')).toBeInTheDocument()
+    expect(screen.getByText('B20')).toBeInTheDocument()
+    expect(screen.queryByText('B21')).not.toBeInTheDocument()
+  })
+})
+
+describe('Blocked result', () => {
+  const blocked = () =>
+    response({
+      jobId: 'job-blocked',
+      downloadUrl: undefined,
+      downloadLocked: true,
+      verification: blockedReport,
+    })
+
+  it('shows the headline, lane summaries and a disabled download', () => {
+    renderWithClient(<ProcessingResults results={[blocked()]} />)
+
+    expect(screen.getByText('Lane 2: barcode contains Kolom_1, expected Kolom_2')).toBeInTheDocument()
+    expect(screen.getByText('lane 1: 20/20 barcodes OK')).toBeInTheDocument()
+    expect(screen.getByText('lane 2: 20/20 barcodes contain Kolom_1, expected Kolom_2')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeDisabled()
+  })
+
+  it('enables "Download anyway" only at 10 trimmed characters and unlocks on success', async () => {
+    const user = userEvent.setup()
+    const overrideSpy = vi
+      .spyOn(apiClient, 'overrideVerification')
+      .mockResolvedValue({ success: true, downloadLocked: false, downloadUrl: '/api/pdf/jobs/job-blocked/download' })
+    const downloadSpy = vi.spyOn(apiClient, 'downloadFile').mockResolvedValue()
+
+    renderWithClient(<ProcessingResults results={[blocked()]} />)
+
+    const reason = screen.getByPlaceholderText('Reason and your name')
+    const submit = screen.getByRole('button', { name: /download anyway/i })
+    expect(submit).toBeDisabled()
+
+    await user.type(reason, '   short    ')
+    expect(submit).toBeDisabled()
+
+    await user.clear(reason)
+    await user.type(reason, '  Checked by hand - Mike  ')
+    expect(submit).toBeEnabled()
+
+    await user.click(submit)
+
+    expect(overrideSpy).toHaveBeenCalledWith('job-blocked', 'Checked by hand - Mike')
+    await waitFor(() => expect(screen.getByRole('button', { name: /^download$/i })).toBeEnabled())
+    expect(downloadSpy).toHaveBeenCalledWith('/api/pdf/jobs/job-blocked/download', '916202_VDP_1_A180_REV.pdf')
+    expect(screen.queryByPlaceholderText('Reason and your name')).not.toBeInTheDocument()
+  })
+
+  it('shows the backend message when the override is rejected (409)', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'overrideVerification').mockRejectedValue(
+      new ApiError('This job has already been overridden.', 409)
+    )
+
+    renderWithClient(<ProcessingResults results={[blocked()]} />)
+
+    await user.type(screen.getByPlaceholderText('Reason and your name'), 'Checked by hand - Mike')
+    await user.click(screen.getByRole('button', { name: /download anyway/i }))
+
+    expect(await screen.findByText('This job has already been overridden.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeDisabled()
+  })
+
+  it('shows "Not checked against CSV" on a NotChecked result with an enabled download', () => {
+    renderWithClient(
+      <ProcessingResults
+        results={[response({ verification: report({ outcome: 'NotChecked', headline: 'Not checked: verification is off', mode: 'Off' }) })]}
+      />
+    )
+    expect(screen.getByText('Not checked against CSV')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeEnabled()
+  })
+})
+
+describe('ProcessingForm CSV lookup', () => {
+  const pdf = (name: string) => new File(['%PDF'], name, { type: 'application/pdf', lastModified: 1 })
+
+  const found: CsvLookupResult = {
+    status: 'found',
+    csvPath: '/Volumes/Cerm/VDP/Klant/F/916202 job/csv/916202 VDP_1.csv',
+    candidates: ['Klant/F/916202 job/csv/916202 VDP_1.csv'],
+    nearestFolder: null,
+    message: 'CSV found.',
+  }
+  const notFound: CsvLookupResult = {
+    status: 'not-found',
+    csvPath: null,
+    candidates: [],
+    nearestFolder: 'Klant/F/A17291 job',
+    message: 'Job folder found but no matching CSV in its csv folder.',
+  }
+
+  const listings: Record<string, CermEntry[]> = {
+    'Klant/F/A17291 job': [{ name: 'csv', relativePath: 'Klant/F/A17291 job/csv', isFolder: true }],
+    'Klant/F/A17291 job/csv': [
+      { name: 'A17291 VDP_2.csv', relativePath: 'Klant/F/A17291 job/csv/A17291 VDP_2.csv', isFolder: false },
+    ],
+  }
+
+  const addFiles = async (user: ReturnType<typeof userEvent.setup>, container: HTMLElement, files: File[]) => {
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+    await user.upload(input, files)
+  }
+
+  it('shows "Looking up CSV…" and then the CSV path or a picker button per file', async () => {
+    const user = userEvent.setup()
+    let resolveFirst: (r: CsvLookupResult) => void = () => {}
+    vi.spyOn(apiClient, 'locateCsv').mockImplementation((name: string) =>
+      name.startsWith('916202')
+        ? new Promise<CsvLookupResult>(resolve => { resolveFirst = resolve })
+        : Promise.resolve(notFound)
+    )
+
+    const { container } = renderWithClient(<ProcessingForm />)
+    await addFiles(user, container, [pdf('916202 VDP_1-vdp.pdf'), pdf('A17291 vdp2.pdf')])
+
+    // react-dropzone hands dropped files over asynchronously
+    expect(await screen.findByText('Looking up CSV…')).toBeInTheDocument()
+    expect(await screen.findByText('Job folder found but no matching CSV in its csv folder.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Choose CSV on Cerm' })).toBeInTheDocument()
+
+    resolveFirst(found)
+    expect(await screen.findByText('CSV: Klant/F/916202 job/csv/916202 VDP_1.csv')).toBeInTheDocument()
+    expect(screen.queryByText('Looking up CSV…')).not.toBeInTheDocument()
+  })
+
+  it('shows the picker button for an ambiguous match', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'locateCsv').mockResolvedValue({
+      status: 'ambiguous',
+      csvPath: null,
+      candidates: ['K/F/J/csv/a VDP_1.csv', 'K/F/J2/csv/b VDP_1.csv'],
+      nearestFolder: null,
+      message: 'Several CSVs match; pick one.',
+    })
+
+    const { container } = renderWithClient(<ProcessingForm />)
+    await addFiles(user, container, [pdf('916202 VDP_1-vdp.pdf')])
+
+    expect(await screen.findByText('Several CSVs match; pick one.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Choose CSV on Cerm' })).toBeInTheDocument()
+  })
+
+  it('lets the operator pick a CSV on Cerm and sends csvPath and verificationMode with the upload', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'locateCsv').mockImplementation((name: string) =>
+      Promise.resolve(name.startsWith('916202') ? found : notFound)
+    )
+    const browseSpy = vi
+      .spyOn(apiClient, 'browseCerm')
+      .mockImplementation((path: string) => Promise.resolve(listings[path] ?? []))
+    const processSpy = vi
+      .spyOn(apiClient, 'processPdf')
+      .mockImplementation((request: PdfProcessingRequest) =>
+        Promise.resolve(response({ outputFileName: request.pdfFile.name }))
+      )
+    const onComplete = vi.fn()
+
+    const { container } = renderWithClient(<ProcessingForm onProcessingComplete={onComplete} />)
+    await addFiles(user, container, [pdf('916202 VDP_1-vdp.pdf'), pdf('A17291 vdp2.pdf')])
+
+    await user.click(await screen.findByRole('button', { name: 'Choose CSV on Cerm' }))
+
+    const picker = await screen.findByTestId('csv-picker')
+    expect(browseSpy).toHaveBeenCalledWith('Klant/F/A17291 job')
+    await user.click(await within(picker).findByRole('button', { name: /^csv$/ }))
+    expect(browseSpy).toHaveBeenCalledWith('Klant/F/A17291 job/csv')
+    await user.click(await within(picker).findByRole('button', { name: /A17291 VDP_2\.csv/ }))
+
+    expect(await screen.findByText('CSV: Klant/F/A17291 job/csv/A17291 VDP_2.csv')).toBeInTheDocument()
+    expect(screen.queryByTestId('csv-picker')).not.toBeInTheDocument()
+
+    // default mode is Quick
+    expect(screen.getByLabelText('CSV check')).toHaveValue('Quick')
+
+    await user.click(screen.getByRole('button', { name: /process 2 files/i }))
+
+    await waitFor(() => expect(onComplete).toHaveBeenCalled(), { timeout: 4000 })
+    const requests = processSpy.mock.calls.map(call => call[0])
+    expect(requests[0]).toMatchObject({
+      csvPath: found.csvPath,
+      verificationMode: 'Quick',
+    })
+    expect(requests[1]).toMatchObject({
+      csvPath: 'Klant/F/A17291 job/csv/A17291 VDP_2.csv',
+      verificationMode: 'Quick',
+    })
+  })
+
+  it('sends the chosen mode and no csvPath for a file without a CSV', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'locateCsv').mockResolvedValue(notFound)
+    const processSpy = vi.spyOn(apiClient, 'processPdf').mockResolvedValue(
+      response({ verification: report({ outcome: 'NotChecked', headline: 'Not checked: no CSV chosen' }) })
+    )
+    const onComplete = vi.fn()
+
+    const { container } = renderWithClient(<ProcessingForm onProcessingComplete={onComplete} />)
+    await addFiles(user, container, [pdf('A17291 vdp2.pdf')])
+    await screen.findByRole('button', { name: 'Choose CSV on Cerm' })
+
+    await user.selectOptions(screen.getByLabelText('CSV check'), 'Full')
+    await user.click(screen.getByRole('button', { name: /process pdf/i }))
+
+    await waitFor(() => expect(onComplete).toHaveBeenCalled())
+    const request = processSpy.mock.calls[0][0]
+    expect(request.verificationMode).toBe('Full')
+    expect(request.csvPath).toBeUndefined()
+  })
+})
