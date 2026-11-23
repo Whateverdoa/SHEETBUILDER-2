@@ -41,11 +41,12 @@ public class CsvVerifierTests
         public PageReading Read(int pageNumber, IReadOnlyList<(float Left, float Right)>? retryBands = null)
         {
             if (pageNumber < 1 || pageNumber > PageCount) throw new ArgumentOutOfRangeException(nameof(pageNumber));
-            Calls.Add((pageNumber, retryBands));
+            lock (Calls) Calls.Add((pageNumber, retryBands));
             return _read(pageNumber, retryBands);
         }
 
-        public void Dispose() { }
+        public bool Disposed { get; private set; }
+        public void Dispose() => Disposed = true;
     }
 
     private static readonly float[] Centres = { 100, 300, 500, 700 };
@@ -357,5 +358,144 @@ public class CsvVerifierTests
         Assert.Equal(39, report.RowsChecked);
         Assert.Equal(VerificationMode.Full, report.Mode);
         Assert.Equal(Enumerable.Range(1, 39).Select(i => (i, 39)), progress);
+    }
+
+    [Fact]
+    public void SecondBarcodeInLane_LinkedToOtherColumn_Blocks()
+    {
+        var csv = RealLike();
+        // Lane 1 carries a QR with Kolom_1 and, next to it, a Code 128 linked to Kolom_2.
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3);
+            var codes = page.Barcodes.Append(new DecodedBarcode(V(p, 2), "CODE_128", 130)).ToList();
+            return page with { Barcodes = codes };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal("lane 1: 20/20 barcodes contain Kolom_2, expected Kolom_1", report.Lanes[0].Summary);
+        Assert.Equal(20, report.Lanes[0].Wrong);
+        Assert.Equal("Kolom_2", report.Lanes[0].ContainsColumn);
+        Assert.Equal("lane 2: 20/20 OK", report.Lanes[1].Summary);
+        Assert.Equal(new RowProblem(2, 1, V(2, 1), V(2, 2), "wrong"), report.Examples[0]);
+    }
+
+    [Fact]
+    public void StaticBarcode_MissingOnSomeRows_StillIgnored()
+    {
+        var csv = RealLike();
+        var shown = 0;
+        var withStatic = new HashSet<int>();
+        foreach (var r in Enumerable.Range(2, 10).Concat(Enumerable.Range(31, 10)))
+            if (shown++ < 15) withStatic.Add(r); // static on 15 of the 20 checked rows
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3);
+            if (!withStatic.Contains(p)) return page;
+            return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode("8712345678906", "EAN_13", 320)).ToList() };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Equal(new[] { "8712345678906" }, report.StaticBarcodes);
+    }
+
+    [Fact]
+    public void AllRowsCovered_NotChecked()
+    {
+        var csv = Csv(10, 2, (_, _) => true);
+        var pages = new FakePages(10, (p, _) => Page(p, 2, barcode: _ => null, text: _ => null));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.NotChecked, report.Outcome);
+        Assert.Equal("No visible barcodes to check: every checked row is covered", report.Headline);
+        Assert.Empty(pages.Calls);
+    }
+
+    [Fact]
+    public void Examples_ListBlockingProblemsBeforeWarnings()
+    {
+        var csv = RealLike();
+        // No printed numbers anywhere (60 warnings), lane 2 barcode wrong on the last row only.
+        var pages = new FakePages(40, (p, _) => Page(p, 3,
+            barcode: k => p == 40 && k == 2 ? V(p, 3) : V(p, k), text: _ => null));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal(20, report.Examples.Count);
+        Assert.Equal(new RowProblem(40, 2, V(40, 2), V(40, 3), "wrong"), report.Examples[0]);
+        Assert.All(report.Examples.Skip(1), e => Assert.Equal("text-not-read", e.Kind));
+        Assert.Equal(2, report.Examples[1].Row);
+    }
+
+    [Fact]
+    public void Examples_LaneNeverReadCountsAsBlocking()
+    {
+        var csv = RealLike();
+        var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: k => k == 3 ? null : V(p, k), text: _ => null));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.All(report.Examples, e => Assert.Equal("not-read", e.Kind));
+    }
+
+    [Fact]
+    public void Parallel_SameReportAsSequential()
+    {
+        var csv = Csv(200, 4, (r, k) => r == 1 || (k == 3 && r % 7 == 0));
+        PageReading Read(int p, IReadOnlyList<(float Left, float Right)>? bands) => Page(p, 4,
+            barcode: k => k == 3 && p % 7 == 0 ? null
+                : p % 13 == 0 && k == 2 && bands is null ? null       // read only on retry
+                : p % 17 == 0 && k == 4 ? null                        // never read
+                : p % 23 == 0 && k == 1 ? V(p, 2)                     // wrong
+                : V(p, k),
+            text: k => k == 3 && p % 7 == 0 ? null : p % 11 == 0 ? null : V(p, k));
+
+        var opened = new List<FakePages>();
+        Func<IPageInspector> open = () => { var f = new FakePages(200, Read); lock (opened) opened.Add(f); return f; };
+
+        var progress1 = new List<(int, int)>();
+        var progress4 = new List<(int, int)>();
+        var seq = CsvVerifier.Verify(csv, open, VerificationMode.Full, Options, (d, t) => progress1.Add((d, t)), 1);
+        var par = CsvVerifier.Verify(csv, open, VerificationMode.Full, Options, (d, t) => { lock (progress4) progress4.Add((d, t)); }, 4);
+        var single = CsvVerifier.Verify(csv, new FakePages(200, Read), VerificationMode.Full, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, seq.Outcome);
+        foreach (var other in new[] { par, single })
+        {
+            Assert.Equal(seq.Outcome, other.Outcome);
+            Assert.Equal(seq.Headline, other.Headline);
+            Assert.Equal(seq.RowsChecked, other.RowsChecked);
+            Assert.Equal(seq.Lanes, other.Lanes);
+            Assert.Equal(seq.Examples, other.Examples);
+            Assert.Equal(seq.StaticBarcodes, other.StaticBarcodes);
+        }
+        Assert.Equal(Enumerable.Range(1, 199).Select(i => (i, 199)), progress1);
+        Assert.Equal(Enumerable.Range(1, 199).Select(i => (i, 199)), progress4);
+        Assert.True(opened.Count > 2);
+        Assert.All(opened, f => Assert.True(f.Disposed));
+    }
+
+    [Fact]
+    public void StoredReadings_KeepOnlyRelevantWords()
+    {
+        var csv = RealLike();
+        // Lots of unrelated words on every page must not change the outcome.
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3);
+            var noise = Enumerable.Range(0, 200).Select(i => new TextRun($"noise{i}", i * 4f));
+            return page with { Text = page.Text.Concat(noise).ToList() };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
     }
 }

@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
 /// <summary>
@@ -8,11 +10,30 @@ public static class CsvVerifier
 {
     private const string NotBelong = "CSV does not belong to this PDF";
 
+    /// <summary>
+    /// Reads the selected rows with up to <paramref name="maxDegreeOfParallelism"/> workers, each with its own
+    /// inspector from <paramref name="openInspector"/> (inspectors are not thread-safe; every one opened is
+    /// disposed here). The report does not depend on the degree. onRowChecked is called serially with a
+    /// rising done count.
+    /// </summary>
+    public static VerificationReport Verify(VerificationCsv csv, Func<IPageInspector> openInspector,
+        VerificationMode mode, VerificationOptions options, Action<int, int>? onRowChecked = null,
+        int maxDegreeOfParallelism = 1)
+    {
+        using var main = openInspector();
+        return Run(csv, main, openInspector, mode, options, onRowChecked, Math.Max(1, maxDegreeOfParallelism));
+    }
+
+    /// <summary>Single-inspector, sequential verification. The caller keeps ownership of <paramref name="pages"/>.</summary>
     public static VerificationReport Verify(VerificationCsv csv, IPageInspector pages, VerificationMode mode,
-        VerificationOptions options, Action<int, int>? onRowChecked = null)
+        VerificationOptions options, Action<int, int>? onRowChecked = null) =>
+        Run(csv, pages, null, mode, options, onRowChecked, 1);
+
+    private static VerificationReport Run(VerificationCsv csv, IPageInspector main, Func<IPageInspector>? open,
+        VerificationMode mode, VerificationOptions options, Action<int, int>? onRowChecked, int degree)
     {
         var covering = options.CoveringBackgrounds;
-        var pdfPages = pages.PageCount;
+        var pdfPages = main.PageCount;
 
         VerificationReport Report(VerificationOutcome outcome, string headline, int rowsChecked,
             IReadOnlyList<LaneFinding>? lanes, IReadOnlyList<RowProblem>? examples) =>
@@ -27,42 +48,94 @@ public static class CsvVerifier
 
         var rows = RowSelector.Select(csv, mode, options.QuickRows, covering);
         if (rows.Count == 0)
-            return Report(VerificationOutcome.NotChecked, "Not checked: every row is covered, nothing to compare", 0, null, null);
+            return Report(VerificationOutcome.NotChecked,
+                "No visible barcodes to check: every checked row is covered", 0, null, null);
 
         var job = new Job(csv, covering, rows);
-
-        // Pass 1: read every selected row. The first one also confirms the CSV belongs to this PDF.
-        for (var i = 0; i < rows.Count; i++)
+        var done = 0;
+        var gate = new object();
+        void RowDone()
         {
-            var row = rows[i];
-            var reading = pages.Read(row);
-            if (i == 0 && !job.AnyValueOnPage(row, reading))
-            {
-                reading = pages.Read(row, new[] { (0f, reading.PageWidth) });
-                if (!job.AnyValueOnPage(row, reading))
-                {
-                    onRowChecked?.Invoke(1, rows.Count);
-                    return Report(VerificationOutcome.Blocked,
-                        $"{NotBelong}: no value of row {row} found on page {row}", 1, null, null);
-                }
-            }
-            job.Readings[i] = reading;
-            onRowChecked?.Invoke(i + 1, rows.Count);
+            lock (gate) onRowChecked?.Invoke(++done, rows.Count);
         }
+
+        // The first row confirms the CSV belongs to this PDF before anything else is read.
+        var first = main.Read(rows[0]);
+        if (!job.AnyValueOnPage(rows[0], first))
+        {
+            first = main.Read(rows[0], new[] { (0f, first.PageWidth) });
+            if (!job.AnyValueOnPage(rows[0], first))
+            {
+                RowDone();
+                return Report(VerificationOutcome.Blocked,
+                    $"{NotBelong}: no value of row {rows[0]} found on page {rows[0]}", 1, null, null);
+            }
+        }
+        job.Store(0, first);
+        RowDone();
+
+        // Pass 1: read the remaining selected rows.
+        ForEach(rows.Count - 1, main, open, degree, (pages, n) =>
+        {
+            var i = n + 1;
+            job.Store(i, pages.Read(rows[i]));
+            RowDone();
+        });
 
         job.FindStaticBarcodes();
         job.FindLaneCentres();
 
         // Pass 2: re-read rows where an expected lane has no barcode, with only those lanes as retry bands.
-        for (var i = 0; i < rows.Count; i++)
+        var retries = Enumerable.Range(0, rows.Count)
+            .Select(i => (Index: i, Missing: job.MissingLanes(i)))
+            .Where(r => r.Missing.Count > 0)
+            .Select(r => (r.Index, Bands: r.Missing.Select(k => job.Band(k, job.Readings[r.Index].PageWidth)).ToList()))
+            .ToList();
+        ForEach(retries.Count, main, open, degree, (pages, n) =>
         {
-            var missing = job.MissingLanes(i);
-            if (missing.Count == 0) continue;
-            var width = job.Readings[i].PageWidth;
-            job.Readings[i] = pages.Read(rows[i], missing.Select(k => job.Band(k, width)).ToList());
-        }
+            var (i, bands) = retries[n];
+            job.Store(i, pages.Read(rows[i], bands));
+        });
 
         return job.Classify(Report);
+    }
+
+    /// <summary>
+    /// Runs body(inspector, n) for n in 0..count-1. Worker 0 uses <paramref name="main"/>; every other worker
+    /// opens (and disposes) its own inspector. Without an opener everything runs on main, in order.
+    /// </summary>
+    private static void ForEach(int count, IPageInspector main, Func<IPageInspector>? open, int degree,
+        Action<IPageInspector, int> body)
+    {
+        var workers = open is null ? 1 : Math.Min(degree, count);
+        if (workers <= 1)
+        {
+            for (var n = 0; n < count; n++) body(main, n);
+            return;
+        }
+
+        var next = -1;
+        void Work(IPageInspector pages)
+        {
+            int n;
+            while ((n = Interlocked.Increment(ref next)) < count) body(pages, n);
+        }
+
+        var tasks = Enumerable.Range(0, workers).Select(w => Task.Run(() =>
+        {
+            if (w == 0) { Work(main); return; }
+            using var own = open!();
+            Work(own);
+        })).ToArray();
+        try
+        {
+            Task.WaitAll(tasks);
+        }
+        catch (AggregateException e)
+        {
+            ExceptionDispatchInfo.Capture(e.Flatten().InnerExceptions[0]).Throw();
+            throw;
+        }
     }
 
     private static string Clean(string value) => value.Trim();
@@ -115,20 +188,37 @@ public static class CsvVerifier
         }
 
         /// <summary>
-        /// A barcode value present on every checked row that equals no Kolom value of its row is static artwork.
-        /// Needs at least two rows, so a single odd barcode is never excused as static.
+        /// Stores a reading for the later passes, keeping all barcodes but only the words that contain one of
+        /// this row's Kolom values (the only words the text check can use). Thread-safe per index.
+        /// </summary>
+        public void Store(int i, PageReading reading)
+        {
+            var row = _rows[i];
+            var values = Enumerable.Range(1, _lanes).Select(k => Expected(row, k)).Where(v => v.Length > 0).ToList();
+            var words = reading.Text.Where(w => values.Any(v => w.Text.Contains(v, StringComparison.Ordinal))).ToList();
+            Readings[i] = reading with { Text = words };
+        }
+
+        /// <summary>
+        /// A barcode value that appears on at least half of the checked rows and never equals a Kolom value of
+        /// its row is static artwork. Needs at least two rows, so a single odd barcode is never excused as static.
         /// </summary>
         public void FindStaticBarcodes()
         {
             if (Readings.Length < 2) return;
-            List<string>? common = null;
-            foreach (var r in Readings)
+            var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+            var variable = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < Readings.Length; i++)
             {
-                var values = r.Barcodes.Select(b => Clean(b.Value)).Distinct();
-                common = common is null ? values.ToList() : common.Intersect(values).ToList();
+                foreach (var v in Readings[i].Barcodes.Select(b => Clean(b.Value)).Distinct())
+                {
+                    seen[v] = seen.GetValueOrDefault(v) + 1;
+                    if (ColumnOf(_rows[i], v) is not null) variable.Add(v);
+                }
             }
             _static = new HashSet<string>(
-                common!.Where(v => _rows.All(row => ColumnOf(row, v) is null)), StringComparer.Ordinal);
+                seen.Where(p => p.Value * 2 >= Readings.Length && !variable.Contains(p.Key)).Select(p => p.Key),
+                StringComparer.Ordinal);
         }
 
         public IReadOnlyList<string> StaticBarcodes => _static.OrderBy(v => v, StringComparer.Ordinal).ToList();
@@ -265,22 +355,20 @@ public static class CsvVerifier
                     var expected = Expected(row, k);
                     t.Expected++;
 
-                    // A. Barcode: OK if any barcode in the band equals Kolom_k; otherwise the nearest one is wrong.
-                    var inBand = Variable(reading).Where(b => LaneAt(b.CentreX) == k)
-                        .OrderBy(b => Math.Abs(b.CentreX - _centres[k - 1])).ToList();
-                    if (inBand.Any(b => Clean(b.Value) == expected)) t.Ok++;
-                    else if (inBand.Count > 0)
+                    // A. Barcodes: every variable barcode in the band must equal Kolom_k; each other one is wrong.
+                    var inBand = Variable(reading).Where(b => LaneAt(b.CentreX) == k).OrderBy(b => b.CentreX).ToList();
+                    if (inBand.Count == 0)
                     {
-                        var actual = Clean(inBand[0].Value);
+                        t.NotRead++;
+                        problems.Add(new RowProblem(row, k, expected, null, "not-read"));
+                    }
+                    if (inBand.Any(b => Clean(b.Value) == expected)) t.Ok++;
+                    foreach (var actual in inBand.Select(b => Clean(b.Value)).Where(v => v != expected))
+                    {
                         t.Wrong++;
                         var column = ColumnOf(row, actual);
                         if (column is not null) t.WrongColumns[column] = t.WrongColumns.GetValueOrDefault(column) + 1;
                         problems.Add(new RowProblem(row, k, expected, actual, "wrong"));
-                    }
-                    else
-                    {
-                        t.NotRead++;
-                        problems.Add(new RowProblem(row, k, expected, null, "not-read"));
                     }
 
                     // C. Printed number: the band must contain Kolom_k; another column's value without it is wrong.
@@ -305,7 +393,9 @@ public static class CsvVerifier
 
             var lanes = tally.Select(t => t.ToFinding()).ToList();
             var blocking = tally.Where(t => t.IsBlocking).Select(t => t.Summary).ToList();
-            var examples = problems.OrderBy(p => p.Row).ThenBy(p => p.Lane)
+            // Blocking problems (wrong, text-wrong, not-read in a lane that was never read) before warnings.
+            bool Blocks(RowProblem p) => p.Kind is "wrong" or "text-wrong" || (p.Kind == "not-read" && tally[p.Lane - 1].NeverRead);
+            var examples = problems.OrderBy(p => Blocks(p) ? 0 : 1).ThenBy(p => p.Row).ThenBy(p => p.Lane)
                 .Take(VerificationReport.MaxExamples).ToList();
 
             VerificationOutcome outcome;
@@ -344,7 +434,7 @@ public static class CsvVerifier
         private static (string Column, int Count)? Top(Dictionary<string, int> d) =>
             d.Count == 0 ? null : d.OrderByDescending(p => p.Value).ThenBy(p => p.Key).Select(p => (p.Key, p.Value)).First();
 
-        private bool NeverRead => Expected > 0 && NotRead == Expected;
+        public bool NeverRead => Expected > 0 && NotRead == Expected;
         public bool IsBlocking => Wrong > 0 || TextWrong > 0 || NeverRead;
 
         public string Summary
