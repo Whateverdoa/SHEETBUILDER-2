@@ -8,16 +8,24 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services.Imposition
     /// <summary>Imposition engine backed by iText 8 (each source page becomes a Form XObject).</summary>
     public sealed class ITextImpositionEngine : IImpositionEngine
     {
+        private readonly bool _stripEskoMetadata;
+
+        /// <param name="stripEskoMetadata">
+        /// Drop the per-label /PieceInfo (Esko crosshair data) and /LastModified that VDP exports put on
+        /// every page. Renderers ignore both; off by default so output matches what production expects.
+        /// </param>
+        public ITextImpositionEngine(bool stripEskoMetadata = false) => _stripEskoMetadata = stripEskoMetadata;
+
         public string Name => "itext";
 
-        public IImpositionSource OpenSource(string sourcePath) => new Source(sourcePath);
+        public IImpositionSource OpenSource(string sourcePath) => new Source(sourcePath, _stripEskoMetadata);
 
         private sealed class Source : IImpositionSource
         {
             private static readonly PdfName DocumentPartKey = new("DPart");
             private readonly PdfDocument _document;
 
-            public Source(string path)
+            public Source(string path, bool stripEskoMetadata)
             {
                 _document = new PdfDocument(new PdfReader(path));
                 int count = _document.GetNumberOfPages();
@@ -30,6 +38,11 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services.Imposition
                     // every original page with its content, into the output as unreachable objects.
                     // The reader is read-only, so this only changes the in-memory copy.
                     page.GetPdfObject().Remove(DocumentPartKey);
+                    if (stripEskoMetadata)
+                    {
+                        page.GetPdfObject().Remove(PdfName.PieceInfo);
+                        page.GetPdfObject().Remove(PdfName.LastModified);
+                    }
                     var size = page.GetPageSize();
                     boxes[i - 1] = new PageBox(size.GetWidth(), size.GetHeight());
 

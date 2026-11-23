@@ -9,18 +9,18 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services.Imposition
         /// Unknown names fall back to iText with a warning: a typo in configuration must never stop
         /// the press, and iText is the proven engine.
         /// </summary>
-        public static IImpositionEngine Create(string? configuredName, ILogger logger)
+        public static IImpositionEngine Create(string? configuredName, ILogger logger, bool stripEskoMetadata = false)
         {
             var name = string.IsNullOrWhiteSpace(configuredName) ? DefaultName : configuredName.Trim().ToLowerInvariant();
 
             switch (name)
             {
                 case "itext":
-                    return new ITextImpositionEngine();
+                    return new ITextImpositionEngine(stripEskoMetadata);
                 default:
                     logger.LogWarning("Unknown imposition engine '{Engine}' in Imposition:Engine; falling back to '{Default}'. Known engines: itext.",
                         configuredName, DefaultName);
-                    return new ITextImpositionEngine();
+                    return new ITextImpositionEngine(stripEskoMetadata);
             }
         }
     }
