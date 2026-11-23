@@ -86,6 +86,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         {
             var stopwatch = Stopwatch.StartNew();
             var response = new PdfProcessingResponse();
+            string? outputFilePath = null;
 
             try
             {
@@ -94,7 +95,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 bool reverseOrder = order.Equals("Rev", StringComparison.OrdinalIgnoreCase);
                 string postfix = $"A{rotationAngle}_{order.ToUpper()}";
                 string directory = Path.GetDirectoryName(sourceFilePath)!;
-                string outputFilePath = Path.Combine(directory,
+                outputFilePath = Path.Combine(directory,
                     $"{Path.GetFileNameWithoutExtension(sourceFilePath)}_{postfix}{Path.GetExtension(sourceFilePath)}");
 
                 progress?.Stage(ProcessingStage.PreparingDimensions, "Analyzing document structure...");
@@ -152,6 +153,9 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 response.Success = false;
                 response.Message = $"Error processing PDF: {ex.Message}";
                 progress?.Fail(ex.Message);
+                // A failed job leaves no output behind, so a missing verification record never means
+                // "blocked but unrecorded" (the download lock treats no record as not blocked).
+                if (outputFilePath != null) SafeDeleteFile(outputFilePath, "output of failed job");
             }
             finally
             {

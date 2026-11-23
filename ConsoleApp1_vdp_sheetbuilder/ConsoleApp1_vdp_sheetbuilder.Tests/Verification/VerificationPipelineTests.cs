@@ -165,17 +165,31 @@ public sealed class VerificationPipelineTests : IDisposable
         public void CleanupOldJobs() => _inner.CleanupOldJobs();
     }
 
+    private sealed class ThrowingStore : IJobVerificationStore
+    {
+        public Task SaveAsync(string jobId, string? csvPath, string outputFileName, VerificationReport report) =>
+            throw new InvalidOperationException("database is down");
+        public Task<JobVerificationEntity?> GetByJobAsync(string jobId) => Task.FromResult<JobVerificationEntity?>(null);
+        public Task<JobVerificationEntity?> GetByOutputFileAsync(string outputFileName) => Task.FromResult<JobVerificationEntity?>(null);
+        public Task<bool> OverrideAsync(string jobId, string reason) => Task.FromResult(false);
+    }
+
+    private sealed class ThrowingInspectors : IPageInspectorFactory
+    {
+        public IPageInspector Open(string pdfPath) => throw new InvalidOperationException("renderer crashed");
+    }
+
     private PdfProcessingService Service(IPageInspectorFactory factory, IJobVerificationStore store) =>
         new(new Env { WebRootPath = _work }, new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance,
             factory, store, Options.Create(new VerificationOptions { CermRoot = _cermRoot }));
 
     // ---------- HTTP harness ----------
 
-    private SheetBuilderWebApplicationFactory App() => new(new Dictionary<string, string?>
+    private SheetBuilderWebApplicationFactory App(Action<IServiceCollection>? services = null) => new(new Dictionary<string, string?>
     {
         ["Verification:CermRoot"] = _cermRoot,
         ["Verification:DefaultMode"] = "Quick",
-    });
+    }, services);
 
     private static MultipartFormDataContent Form(string pdfPath, string fileName, string? csvPath, string? mode = null)
     {
@@ -460,5 +474,73 @@ public sealed class VerificationPipelineTests : IDisposable
 
         Assert.Equal("Completed", end.Stage);
         Assert.Equal(VerificationOutcome.Passed, end.Result!.Verification!.Outcome);
+    }
+
+    [Fact]
+    public async Task BlockedReportNotStored_JobFails_AndOutputIsDeleted()
+    {
+        var csv = WriteCsv();
+        var progress = new ProgressService(NullLogger<ProgressService>.Instance);
+        var jobId = progress.CreateJob();
+        var source = MislinkedPdf();
+        var output = Path.Combine(_work, "J1_vdp1_A0_NORM.pdf");
+
+        var result = await Service(new PdfPageInspectorFactory(), new ThrowingStore())
+            .ProcessPdfWithProgressFromPath(source, "J1_vdp1.pdf", 0, "Norm", jobId, progress, csv, VerificationMode.Quick);
+
+        Assert.False(result.Success);
+        Assert.Null(result.DownloadUrl);
+        Assert.Equal(ProcessingStage.Failed, progress.GetJobStatus(jobId)!.Stage);
+        Assert.False(File.Exists(output), "imposed output must not survive a failed job");
+        Assert.False(File.Exists(source));
+    }
+
+    [Fact]
+    public async Task BlockedReportNotStored_OverHttp_JobFailsWithoutOutput()
+    {
+        var csv = WriteCsv();
+        await using var app = App(s => s.AddScoped<IJobVerificationStore, ThrowingStore>());
+        using var client = app.CreateClient();
+
+        var start = await StartAsync(client, Form(MislinkedPdf(), "J1_vdp1.pdf", csv));
+        var end = await WaitForEndAsync(client, start.JobId!);
+
+        Assert.Equal("Failed", end.Stage);
+        Assert.Null(end.Result?.DownloadUrl);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(app.WebRootPath, "uploads")));
+    }
+
+    [Fact]
+    public async Task BackgroundScopeFailure_DeletesUploadedSource()
+    {
+        // Controllers (request scopes) still get a real service; only the background job's resolution fails.
+        await using var app = App(s => s.AddScoped<IPdfProcessingService>(sp =>
+            Environment.StackTrace.Contains("ControllerFactoryProvider")
+                ? ActivatorUtilities.CreateInstance<PdfProcessingService>(sp)
+                : throw new InvalidOperationException("cannot build service")));
+        using var client = app.CreateClient();
+
+        var start = await StartAsync(client, Form(MatchingPdf(), "J1_vdp1.pdf", csvPath: null));
+        var end = await WaitForEndAsync(client, start.JobId!);
+
+        Assert.Equal("Failed", end.Stage);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(app.WebRootPath, "uploads")));
+    }
+
+    [Fact]
+    public async Task InspectorCrash_IsBlocked_JobVerificationFailed()
+    {
+        var csv = WriteCsv();
+        await using var app = App(s => s.AddSingleton<IPageInspectorFactory, ThrowingInspectors>());
+        using var client = app.CreateClient();
+
+        var start = await StartAsync(client, Form(MatchingPdf(), "J1_vdp1.pdf", csv));
+        var end = await WaitForEndAsync(client, start.JobId!);
+
+        Assert.Equal("VerificationFailed", end.Stage);
+        Assert.True(end.Result!.DownloadLocked);
+        Assert.Equal(VerificationOutcome.Blocked, end.Result.Verification!.Outcome);
+        Assert.StartsWith("Verification could not run: ", end.Result.Verification.Headline);
+        Assert.Equal("Blocked", (await Stored(app, start.JobId!))!.Outcome);
     }
 }

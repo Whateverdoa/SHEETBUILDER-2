@@ -299,6 +299,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     catch (Exception ex)
                     {
                         _logger.LogError(ex, "Background processing failed for job {JobId}", jobId);
+                        // The service normally deletes the upload; if it never ran (e.g. scope resolution failed), do it here.
+                        DeleteUpload(sourceFilePath);
                         _progressService.FailJob(jobId, ex.Message);
                         if (fingerprint.HasValue)
                         {
@@ -318,6 +320,22 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
 
                 _logger.LogError(ex, "Error starting PDF processing with progress");
                 return StatusCode(500, new { success = false, message = "Failed to start processing" });
+            }
+        }
+
+        private void DeleteUpload(string path)
+        {
+            try
+            {
+                if (System.IO.File.Exists(path))
+                {
+                    System.IO.File.Delete(path);
+                    _logger.LogInformation("🗑️ Deleted upload of failed job: {FileName}", Path.GetFileName(path));
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "⚠️ Failed to delete upload of failed job: {FilePath}", path);
             }
         }
 

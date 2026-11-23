@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace ConsoleApp1_vdp_sheetbuilder.Tests.Infrastructure;
 
@@ -12,9 +14,12 @@ public sealed class SheetBuilderWebApplicationFactory : WebApplicationFactory<Pr
     private readonly string _webRoot;
     private readonly string _dbPath;
     private readonly IDictionary<string, string?> _settings;
+    private readonly Action<IServiceCollection>? _services;
 
-    public SheetBuilderWebApplicationFactory(IDictionary<string, string?>? settings = null)
+    public SheetBuilderWebApplicationFactory(IDictionary<string, string?>? settings = null,
+        Action<IServiceCollection>? services = null)
     {
+        _services = services;
         _webRoot = Path.Combine(Path.GetTempPath(), "sheetbuilder-tests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_webRoot);
         _dbPath = Path.Combine(_webRoot + "-db", "sheetbuilder.db");
@@ -40,6 +45,10 @@ public sealed class SheetBuilderWebApplicationFactory : WebApplicationFactory<Pr
 
             config.AddInMemoryCollection(overrides);
         });
+        if (_services != null)
+        {
+            builder.ConfigureTestServices(_services);
+        }
     }
 
     protected override void Dispose(bool disposing)
