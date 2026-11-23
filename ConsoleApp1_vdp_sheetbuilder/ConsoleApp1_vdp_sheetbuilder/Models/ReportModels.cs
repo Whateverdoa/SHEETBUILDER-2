@@ -39,6 +39,13 @@ public class ReportSummary
     public int TotalFilesDeleted { get; set; }
     public long TotalBytesFreed { get; set; }
 
+    // CSV verification (from JobVerification; JobHistory records a blocked job as Completed)
+    public int VerificationChecked { get; set; }
+    public int VerificationPassed { get; set; }
+    public int VerificationBlocked { get; set; }
+    public int VerificationOverridden { get; set; }
+    public int VerificationNotChecked { get; set; }
+
     // Daily Breakdown
     public List<DailyReportItem> DailyBreakdown { get; set; } = new();
 

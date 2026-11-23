@@ -55,8 +55,18 @@ public class ReportService : IReportService
             .Where(c => c.CleanupTime >= startDate && c.CleanupTime < endDate)
             .ToListAsync();
 
+        var verifications = await db.JobVerification
+            .Where(v => v.CreatedAt >= startDate && v.CreatedAt < endDate)
+            .Select(v => new { v.Outcome, Overridden = v.OverrideAt != null })
+            .ToListAsync();
+
         var summary = new ReportSummary
         {
+            VerificationPassed = verifications.Count(v => v.Outcome is "Passed" or "PassedWithWarnings"),
+            VerificationBlocked = verifications.Count(v => v.Outcome == "Blocked"),
+            VerificationOverridden = verifications.Count(v => v.Outcome == "Blocked" && v.Overridden),
+            VerificationNotChecked = verifications.Count(v => v.Outcome == "NotChecked"),
+            VerificationChecked = verifications.Count(v => v.Outcome is "Passed" or "PassedWithWarnings" or "Blocked"),
             StartDate = startDate,
             EndDate = endDate,
             TotalJobs = jobs.Count,
@@ -158,6 +168,10 @@ public class ReportService : IReportService
             AddSectionHeader(document, "Job Statistics", boldFont);
             AddJobStatsTable(document, summary, regularFont);
 
+            // CSV Verification Section
+            AddSectionHeader(document, "CSV Verification", boldFont);
+            AddVerificationTable(document, summary, regularFont);
+
             // Performance Metrics Section
             AddSectionHeader(document, "Performance Metrics", boldFont);
             AddPerformanceTable(document, summary, regularFont);
@@ -247,6 +261,21 @@ public class ReportService : IReportService
         AddTableRow(table, "Average Processing Time", $"{summary.AverageProcessingTimeSeconds:F2} seconds", regularFont);
         AddTableRow(table, "Average Pages/Second", $"{summary.AveragePagesPerSecond:F1}", regularFont);
         AddTableRow(table, "Peak Pages/Second", $"{summary.PeakPagesPerSecond:F1}", regularFont);
+
+        document.Add(table);
+    }
+
+    private static void AddVerificationTable(Document document, ReportSummary summary, PdfFont regularFont)
+    {
+        var table = new Table(UnitValue.CreatePercentArray(new float[] { 2, 1 }))
+            .UseAllAvailableWidth()
+            .SetMarginBottom(15);
+
+        AddTableRow(table, "Checked", summary.VerificationChecked.ToString("N0"), regularFont);
+        AddTableRow(table, "Passed", summary.VerificationPassed.ToString("N0"), regularFont);
+        AddTableRow(table, "Blocked", summary.VerificationBlocked.ToString("N0"), regularFont);
+        AddTableRow(table, "Overridden", summary.VerificationOverridden.ToString("N0"), regularFont);
+        AddTableRow(table, "Not Checked", summary.VerificationNotChecked.ToString("N0"), regularFont);
 
         document.Add(table);
     }
