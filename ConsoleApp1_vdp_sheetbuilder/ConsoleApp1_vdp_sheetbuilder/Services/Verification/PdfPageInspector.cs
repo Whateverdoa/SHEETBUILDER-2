@@ -41,7 +41,8 @@ public sealed class PdfPageInspector : IPageInspector
 
     public int PageCount => _doc.GetNumberOfPages();
 
-    public PageReading Read(int pageNumber, IReadOnlyList<(float Left, float Right)>? retryBands = null)
+    public PageReading Read(int pageNumber, IReadOnlyList<(float Left, float Right)>? retryBands = null,
+        IReadOnlyCollection<string>? formats = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (pageNumber < 1 || pageNumber > PageCount)
@@ -51,11 +52,12 @@ public sealed class PdfPageInspector : IPageInspector
         var frame = PageFrame.For(page);
         var pageWidth = frame.RenderedWidth;
 
+        var possible = PossibleFormats(formats);
         var barcodes = new List<DecodedBarcode>();
         using (var bmp = Render(pageNumber, FirstPassDpi))
         {
-            foreach (var r in CreateReader().DecodeMultiple(bmp) ?? Array.Empty<Result>())
-                AddResult(barcodes, r, FirstPassDpi, 0);
+            foreach (var r in CreateReader(possible).DecodeMultiple(bmp) ?? Array.Empty<Result>())
+                AddResult(barcodes, r, bmp, FirstPassDpi, 0);
         }
 
         if (retryBands is { Count: > 0 })
@@ -73,8 +75,8 @@ public sealed class PdfPageInspector : IPageInspector
                     using var image = SKImage.FromBitmap(bmp);
                     canvas.DrawImage(image, -rect.Left, 0, new SKSamplingOptions(), null);
                 }
-                var r = CreateReader().Decode(crop);
-                if (r != null) AddResult(barcodes, r, RetryDpi, x0);
+                var r = CreateReader(possible).Decode(crop);
+                if (r != null) AddResult(barcodes, r, crop, RetryDpi, x0);
             }
         }
 
@@ -87,18 +89,33 @@ public sealed class PdfPageInspector : IPageInspector
         Conversion.ToImage(_pdfBytes, page: pageNumber - 1, options: new RenderOptions(Dpi: dpi));
 #pragma warning restore CA1416
 
-    private static BarcodeReader CreateReader() => new()
+    private static BarcodeFormat[] PossibleFormats(IReadOnlyCollection<string>? names)
+    {
+        if (names is null) return Formats;
+        var chosen = Formats.Where(f => names.Contains(f.ToString())).ToArray();
+        return chosen.Length > 0 ? chosen : Formats;
+    }
+
+    private static BarcodeReader CreateReader(BarcodeFormat[] formats) => new()
     {
         AutoRotate = false,
-        Options = new ZXing.Common.DecodingOptions { TryHarder = true, PossibleFormats = Formats }
+        Options = new ZXing.Common.DecodingOptions { TryHarder = true, PossibleFormats = formats }
     };
 
-    private static void AddResult(List<DecodedBarcode> into, Result r, int dpi, int pixelOffsetX)
+    private static void AddResult(List<DecodedBarcode> into, Result r, SKBitmap bmp, int dpi, int pixelOffsetX)
     {
         if (r.ResultPoints is not { Length: > 0 }) return;
         var minX = r.ResultPoints.Min(p => p.X);
         var maxX = r.ResultPoints.Max(p => p.X);
-        var centre = (pixelOffsetX + (minX + maxX) / 2f) * 72f / dpi;
+        var minY = r.ResultPoints.Min(p => p.Y);
+        var maxY = r.ResultPoints.Max(p => p.Y);
+        var mid = (minX + maxX) / 2f;
+        // A 1D code is read along one scan line; its result points are the ends of the symbol on that line.
+        // When the code is turned (bars horizontal) that line is vertical, so the points only give the x of the
+        // line, which can be anywhere across the bars. Measure the bars' horizontal extent instead.
+        if (!Is2D(r.BarcodeFormat) && maxY - minY > maxX - minX && BarExtentX(bmp, mid, minY, maxY) is { } bars)
+            mid = (bars.Left + bars.Right) / 2f;
+        var centre = (pixelOffsetX + mid) * 72f / dpi;
 
         var value = r.Text ?? "";
         if (r.BarcodeFormat == BarcodeFormat.CODABAR) value = StripCodabarStartStop(value);
@@ -107,6 +124,42 @@ public sealed class PdfPageInspector : IPageInspector
         if (into.Any(b => b.Value == value && Math.Abs(b.CentreX - centre) < 20f)) return;
         into.Add(new DecodedBarcode(value, r.BarcodeFormat.ToString(), centre));
     }
+
+    private static bool Is2D(BarcodeFormat f) => f is BarcodeFormat.QR_CODE or BarcodeFormat.DATA_MATRIX;
+
+    /// <summary>
+    /// Horizontal extent (pixels) of the dark bars crossed by a vertical scan line at x between y0 and y1:
+    /// on every second row where the line is on (or within 3 pixels of) a bar, walk left and right to the bar's
+    /// ends; the median ends win, so a bar touching other artwork on a few rows does not move the result.
+    /// </summary>
+    private static (float Left, float Right)? BarExtentX(SKBitmap bmp, float x, float y0, float y1)
+    {
+        var cx = Math.Clamp((int)MathF.Round(x), 0, bmp.Width - 1);
+        var top = Math.Clamp((int)MathF.Floor(y0), 0, bmp.Height - 1);
+        var bottom = Math.Clamp((int)MathF.Ceiling(y1), 0, bmp.Height - 1);
+        var lefts = new List<int>();
+        var rights = new List<int>();
+        for (var y = top; y <= bottom; y += 2)
+        {
+            // The line can sit on the symbol's outer edge (ZXing reports it there for the outermost code),
+            // where anti-aliasing leaves it light: start from the nearest dark pixel within 3 pixels.
+            var start = Enumerable.Range(0, 7).Select(d => cx + (d % 2 == 0 ? d / 2 : -(d + 1) / 2))
+                .Where(px => px >= 0 && px < bmp.Width).FirstOrDefault(px => IsDark(bmp.GetPixel(px, y)), -1);
+            if (start < 0) continue;
+            var l = start;
+            while (l > 0 && IsDark(bmp.GetPixel(l - 1, y))) l--;
+            var r = start;
+            while (r < bmp.Width - 1 && IsDark(bmp.GetPixel(r + 1, y))) r++;
+            lefts.Add(l);
+            rights.Add(r + 1);
+        }
+        if (lefts.Count == 0) return null;
+        lefts.Sort();
+        rights.Sort();
+        return (lefts[lefts.Count / 2], rights[rights.Count / 2]);
+    }
+
+    private static bool IsDark(SKColor c) => c.Alpha > 0 && (c.Red * 299 + c.Green * 587 + c.Blue * 114) / 1000 < 128;
 
     private static string StripCodabarStartStop(string v)
     {
@@ -172,7 +225,8 @@ public sealed class PdfPageInspector : IPageInspector
         {
             if (type != EventType.RENDER_TEXT || data is not TextRenderInfo info) return;
 
-            // Each word gets its own centre, from the base-line extent of its characters.
+            // Each word gets its own centre: the middle of its glyph box, i.e. halfway between base line and
+            // ascent line across the word. For turned text the base line alone is one side of the glyphs.
             float? start = null, end = null;
             var word = new System.Text.StringBuilder();
             void Flush()
@@ -186,16 +240,17 @@ public sealed class PdfPageInspector : IPageInspector
             {
                 var text = ch.GetText();
                 if (string.IsNullOrEmpty(text) || text.All(char.IsWhiteSpace)) { Flush(); continue; }
-                var a = ch.GetBaseline().GetStartPoint();
-                var b = ch.GetBaseline().GetEndPoint();
-                var xa = _frame.RenderedX(a.Get(0), a.Get(1));
-                var xb = _frame.RenderedX(b.Get(0), b.Get(1));
+                var xa = Mid(ch.GetBaseline().GetStartPoint(), ch.GetAscentLine().GetStartPoint());
+                var xb = Mid(ch.GetBaseline().GetEndPoint(), ch.GetAscentLine().GetEndPoint());
                 start ??= xa;
                 end = xb;
                 word.Append(text);
             }
             Flush();
         }
+
+        private float Mid(Vector baseline, Vector ascent) =>
+            (_frame.RenderedX(baseline.Get(0), baseline.Get(1)) + _frame.RenderedX(ascent.Get(0), ascent.Get(1))) / 2f;
 
         public ICollection<EventType> GetSupportedEvents() => new[] { EventType.RENDER_TEXT };
     }

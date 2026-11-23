@@ -28,21 +28,26 @@ public class CsvVerifierTests
 
     private sealed class FakePages : IPageInspector
     {
-        private readonly Func<int, IReadOnlyList<(float Left, float Right)>?, PageReading> _read;
+        private readonly Func<int, IReadOnlyList<(float Left, float Right)>?, IReadOnlyCollection<string>?, PageReading> _read;
         public FakePages(int pageCount, Func<int, IReadOnlyList<(float Left, float Right)>?, PageReading> read)
+            : this(pageCount, (p, bands, _) => read(p, bands)) { }
+
+        public FakePages(int pageCount,
+            Func<int, IReadOnlyList<(float Left, float Right)>?, IReadOnlyCollection<string>?, PageReading> read)
         {
             PageCount = pageCount;
             _read = read;
         }
 
         public int PageCount { get; }
-        public List<(int Page, IReadOnlyList<(float Left, float Right)>? Bands)> Calls { get; } = new();
+        public List<(int Page, IReadOnlyList<(float Left, float Right)>? Bands, IReadOnlyCollection<string>? Formats)> Calls { get; } = new();
 
-        public PageReading Read(int pageNumber, IReadOnlyList<(float Left, float Right)>? retryBands = null)
+        public PageReading Read(int pageNumber, IReadOnlyList<(float Left, float Right)>? retryBands = null,
+            IReadOnlyCollection<string>? formats = null)
         {
             if (pageNumber < 1 || pageNumber > PageCount) throw new ArgumentOutOfRangeException(nameof(pageNumber));
-            lock (Calls) Calls.Add((pageNumber, retryBands));
-            return _read(pageNumber, retryBands);
+            lock (Calls) Calls.Add((pageNumber, retryBands, formats));
+            return _read(pageNumber, retryBands, formats);
         }
 
         public bool Disposed { get; private set; }
@@ -497,5 +502,102 @@ public class CsvVerifierTests
         var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+    }
+
+    // Weber A17291 / Etiflex S-103096: ZXing (TryHarder) finds an EAN-8 in the printed text or in QR modules on a
+    // few pages (32732238, 11196723). Only at 200 dpi, never at 150 or 300 dpi; nothing EAN-like is printed there.
+    private static FakePages WithStray(int rows, Func<int, bool> on, string value, string format, float x) =>
+        new(rows, (p, _) =>
+        {
+            var page = Page(p, 3);
+            if (!on(p)) return page;
+            return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode(value, format, x)).ToList() };
+        });
+
+    [Fact]
+    public void MisreadInSymbologyTheJobDoesNotUse_IsIgnoredAndCounted()
+    {
+        var csv = RealLike();
+        var pages = WithStray(40, p => p is 2 or 7, "32732238", "EAN_8", 130);
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Equal("lane 1: 20/20 OK", report.Lanes[0].Summary);
+        Assert.Equal(0, report.Lanes[0].Wrong);
+        Assert.Equal(2, report.IgnoredMisreads);
+        Assert.Equal(
+            "Passed: 20 rows checked, all barcodes and printed numbers match the CSV (ignored 2 misreads in another symbology)",
+            report.Headline);
+    }
+
+    [Fact]
+    public void NonCsvValueInTheJobsOwnSymbology_StillBlocks()
+    {
+        var csv = RealLike();
+        var pages = WithStray(40, p => p is 2 or 7, "32732238", "Code128", 130);
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal(2, report.Lanes[0].Wrong);
+        Assert.Equal(0, report.IgnoredMisreads);
+    }
+
+    [Fact]
+    public void OtherSymbologyCarryingACsvColumn_IsNotIgnored()
+    {
+        var csv = RealLike();
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3);
+            return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode(V(p, 2), "EAN_8", 130)).ToList() };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal("lane 1: 20/20 barcodes contain Kolom_2, expected Kolom_1", report.Lanes[0].Summary);
+    }
+
+    [Fact]
+    public void NoBarcodeMatchesTheCsv_NothingIsIgnored()
+    {
+        var csv = RealLike();
+        // Every barcode carries a value that is in no column: no symbology is confirmed, so all of them count.
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3);
+            return page with { Barcodes = page.Barcodes.Select(b => b with { Value = "9" + b.Value, Format = "EAN_8" }).ToList() };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.All(report.Lanes, l => Assert.Equal(20, l.Wrong));
+        Assert.Equal(0, report.IgnoredMisreads);
+    }
+
+    [Fact]
+    public void LaneClaimedByMisread_IsRetriedWithOnlyTheJobsSymbologies()
+    {
+        // Weber A17291 page 6033: ZXing's EAN-8 reader claims lane 3's Code 128 at every resolution (13189471),
+        // so the Code 128 is never reported. Decoding with only the job's symbology reads it (51620055).
+        var csv = RealLike();
+        var pages = new FakePages(40, (p, bands, formats) =>
+        {
+            var restricted = formats is not null && !formats.Contains("EAN_8");
+            return Page(p, 3, barcode: k => k == 3 && p == 5 && !restricted ? null : V(p, k)) is var page && p == 5 && !restricted
+                ? page with { Barcodes = page.Barcodes.Append(new DecodedBarcode("13189471", "EAN_8", 500)).ToList() }
+                : page;
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Equal("lane 3: 20/20 OK", report.Lanes[2].Summary);
+        var retry = Assert.Single(pages.Calls, c => c.Bands is not null);
+        Assert.Equal(5, retry.Page);
+        Assert.Equal(new[] { "Code128" }, retry.Formats);
     }
 }

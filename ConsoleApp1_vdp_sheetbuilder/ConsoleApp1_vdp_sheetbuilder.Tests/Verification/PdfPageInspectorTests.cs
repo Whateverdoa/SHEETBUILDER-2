@@ -109,7 +109,7 @@ public class PdfPageInspectorTests : IDisposable
     }
 
     // Draws a QR and, below it, a text word with the same horizontal centre (user space).
-    // Returns the user-space centres of both.
+    // Returns the user-space centres of both; the text's is the middle of its glyph box (base line to ascent).
     private static ((float X, float Y) Qr, (float X, float Y) Text) DrawQrAndText(PdfDocument doc, PdfCanvas canvas, float qrX, float qrY)
     {
         var form = new BarcodeQRCode("11880001").CreateFormXObject(ColorConstants.BLACK, 3, doc);
@@ -120,7 +120,7 @@ public class PdfPageInspectorTests : IDisposable
         var font = PdfFontFactory.CreateFont(StandardFonts.HELVETICA);
         var tw = font.GetWidth("2761991211", 12);
         canvas.BeginText().SetFontAndSize(font, 12).MoveText(cx - tw / 2, textY).ShowText("2761991211").EndText();
-        return ((cx, cy), (cx, textY));
+        return ((cx, cy), (cx, textY + font.GetAscent("2761991211", 12) / 2));
     }
 
     [Fact]
@@ -195,5 +195,106 @@ public class PdfPageInspectorTests : IDisposable
         var inspector = Open(Fixture((doc, canvas) => { }));
         inspector.Dispose();
         inspector.Dispose();
+    }
+
+    // Code 128 turned 90 degrees (bars horizontal), as on Weber A17291 and A06234. Its bars span x0..x0+length.
+    private static void DrawRotatedCode128(PdfDocument doc, PdfCanvas canvas, string value, float x0, float y0,
+        float length, float bar)
+    {
+        var bc = new Barcode128(doc);
+        bc.SetCode(value); bc.SetCodeType(Barcode128.CODE128); bc.SetBarHeight(length); bc.SetX(bar); bc.SetFont(null);
+        var form = bc.CreateFormXObject(ColorConstants.BLACK, null, doc);
+        // 90 degrees counter-clockwise: form (x, y) lands at (x0 + length - y, y0 + x).
+        canvas.AddXObjectWithTransformationMatrix(form, 0, 1, -1, 0, x0 + length, y0);
+    }
+
+    // Text reading top to bottom; its glyphs lie right of the base line at x (up points to +x).
+    private static void DrawDownwardText(PdfCanvas canvas, string text, float x, float yTop, float size)
+    {
+        var font = PdfFontFactory.CreateFont(StandardFonts.HELVETICA);
+        canvas.BeginText().SetFontAndSize(font, size).SetTextMatrix(0, -1, 1, 0, x, yTop).ShowText(text).EndText();
+    }
+
+    [Fact]
+    public void Read_RotatedCode128_CentreIsSymbolCentreNotScanLine()
+    {
+        // ZXing reads a turned 1D code along one vertical scan line, so both result points share that line's x,
+        // which can be anywhere across the bars. The lane needs the symbol's centre.
+        var path = Fixture((doc, canvas) => DrawRotatedCode128(doc, canvas, "51600369", 100, 60, length: 120, bar: 1.2f));
+        using var inspector = Open(path);
+        var hit = Assert.Single(inspector.Read(1).Barcodes, b => b.Value == "51600369");
+        Assert.InRange(hit.CentreX, 155, 165);
+    }
+
+    [Fact]
+    public void Read_RotatedCode128InRetryBand_CentreIsSymbolCentre()
+    {
+        var path = Fixture((doc, canvas) => DrawRotatedCode128(doc, canvas, "51600369", 100, 60, length: 120, bar: 1.2f));
+        using var inspector = Open(path);
+        var hit = Assert.Single(inspector.Read(1, new[] { (50f, 300f) }).Barcodes, b => b.Value == "51600369");
+        Assert.InRange(hit.CentreX, 155, 165);
+    }
+
+    [Fact]
+    public void Read_RotatedText_CentreIsGlyphCentreNotBaseLine()
+    {
+        // 20 pt Helvetica: glyphs from the base line (x = 400) up to the ascent line (x = 400 + 14.4).
+        var path = Fixture((doc, canvas) => DrawDownwardText(canvas, "2761993711", 400, 350, 20));
+        using var inspector = Open(path);
+        var run = Assert.Single(inspector.Read(1).Text, t => t.Text == "2761993711");
+        Assert.InRange(run.CentreX, 404, 411);
+    }
+
+    [Fact]
+    public void Verify_SevenLanesOfTurnedCode128WithNumberBeside_Passes()
+    {
+        // Weber A06234 layout: 884 x 179 pt, 7 lanes 122 pt apart; each label has its number reading downwards
+        // left of a turned Code 128 (bars 15..80 pt right of the number's base line).
+        static string Value(int row, int lane) => $"2761{lane}{row:D5}";
+        const int rows = 4, lanes = 7;
+        var path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"inspector-{Guid.NewGuid():N}.pdf");
+        _files.Add(path);
+        using (var doc = new PdfDocument(new PdfWriter(path)))
+        {
+            for (var r = 1; r <= rows; r++)
+            {
+                var canvas = new PdfCanvas(doc.AddNewPage(new iText.Kernel.Geom.PageSize(884.41f, 178.58f)));
+                for (var k = 1; k <= lanes; k++)
+                {
+                    var x = 33.5f + 122f * (k - 1);
+                    DrawDownwardText(canvas, Value(r, k), x, 135, 17);
+                    DrawRotatedCode128(doc, canvas, Value(r, k), x + 15, 40, length: 65, bar: 0.9f);
+                }
+            }
+        }
+        var csvPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"inspector-{Guid.NewGuid():N}.csv");
+        _files.Add(csvPath);
+        File.WriteAllLines(csvPath, new[] { string.Join(",", Enumerable.Range(1, lanes).Select(k => $"Kolom_{k},pdf_{k},omschrijving_{k}")) }
+            .Concat(Enumerable.Range(1, rows).Select(r => string.Join(",", Enumerable.Range(1, lanes).Select(k => $"{Value(r, k)},leeg.pdf,")))));
+
+        var report = CsvVerifier.Verify(VerificationCsv.Load(csvPath), () => Open(path), VerificationMode.Quick,
+            new VerificationOptions());
+
+        Assert.True(report.Outcome == VerificationOutcome.Passed,
+            report.Headline + "; " + string.Join("; ", report.Lanes.Select(l => l.Summary)));
+    }
+
+    [Fact]
+    public void Read_WithFormats_DecodesOnlyThoseSymbologies()
+    {
+        var path = Fixture((doc, canvas) =>
+        {
+            DrawCode128(doc, canvas, "D2640001", 50, 300);
+            var ean = new BarcodeEAN(doc);
+            ean.SetCodeType(BarcodeEAN.EAN8); ean.SetCode("32732238"); ean.SetBarHeight(40); ean.SetX(1.2f); ean.SetFont(null);
+            canvas.AddXObjectAt(ean.CreateFormXObject(ColorConstants.BLACK, null, doc), 350, 300);
+        });
+        using var inspector = Open(path);
+        Assert.Contains(inspector.Read(1).Barcodes, b => b.Value == "32732238" && b.Format == "EAN_8");
+
+        var r = inspector.Read(1, new[] { (300f, 595f) }, new[] { "CODE_128" });
+
+        var only = Assert.Single(r.Barcodes);
+        Assert.Equal("D2640001", only.Value);
     }
 }

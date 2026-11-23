@@ -27,4 +27,10 @@ public record VerificationReport(
 
     /// <summary>Barcodes with the same value on every checked row that match no CSV column: ignored as artwork.</summary>
     public IReadOnlyList<string> StaticBarcodes { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Decodes ignored as misreads: in a symbology none of this job's CSV-matching barcodes use, with a value that
+    /// is no CSV column of its row (ZXing finds EAN-8 in printed text and QR modules).
+    /// </summary>
+    public int IgnoredMisreads { get; init; }
 }

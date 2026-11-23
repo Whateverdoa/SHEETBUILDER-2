@@ -83,9 +83,11 @@ public static class CsvVerifier
         });
 
         job.FindStaticBarcodes();
+        job.FindJobFormats();
         job.FindLaneCentres();
 
-        // Pass 2: re-read rows where an expected lane has no barcode, with only those lanes as retry bands.
+        // Pass 2: re-read rows where an expected lane has no barcode, with only those lanes as retry bands and
+        // only the job's symbologies (another symbology's reader can claim a real barcode, see IsMisread).
         var retries = Enumerable.Range(0, rows.Count)
             .Select(i => (Index: i, Missing: job.MissingLanes(i)))
             .Where(r => r.Missing.Count > 0)
@@ -94,7 +96,7 @@ public static class CsvVerifier
         ForEach(retries.Count, main, open, degree, (pages, n) =>
         {
             var (i, bands) = retries[n];
-            job.Store(i, pages.Read(rows[i], bands));
+            job.Store(i, pages.Read(rows[i], bands, job.Formats));
         });
 
         return job.Classify(Report);
@@ -149,6 +151,7 @@ public static class CsvVerifier
         private readonly IReadOnlyList<int> _rows;
         private readonly int _lanes;
         private HashSet<string> _static = new(StringComparer.Ordinal);
+        private HashSet<string> _formats = new(StringComparer.Ordinal);
         private double[] _centres = Array.Empty<double>();
 
         public Job(VerificationCsv csv, IReadOnlyCollection<string> covering, IReadOnlyList<int> rows)
@@ -223,8 +226,37 @@ public static class CsvVerifier
 
         public IReadOnlyList<string> StaticBarcodes => _static.OrderBy(v => v, StringComparer.Ordinal).ToList();
 
-        private IEnumerable<DecodedBarcode> Variable(PageReading r) =>
-            r.Barcodes.Where(b => !_static.Contains(Clean(b.Value)));
+        /// <summary>
+        /// The symbologies this job's barcodes use: the formats of decoded barcodes that equal a Kolom value of
+        /// their row. Empty when none does (then nothing is excluded as a misread).
+        /// </summary>
+        public IReadOnlyCollection<string>? Formats => _formats.Count > 0 ? _formats.OrderBy(f => f, StringComparer.Ordinal).ToList() : null;
+
+        public void FindJobFormats()
+        {
+            _formats = new HashSet<string>(
+                Enumerable.Range(0, Readings.Length).SelectMany(i => Readings[i].Barcodes
+                    .Where(b => ColumnOf(_rows[i], Clean(b.Value)) is not null).Select(b => b.Format)),
+                StringComparer.Ordinal);
+        }
+
+        /// <summary>
+        /// A decode in a symbology the job does not use whose value is no Kolom value of its row is a misread,
+        /// not a barcode: ZXing's EAN-8 reader (8 digits, one check digit) finds such codes in printed text and
+        /// in QR modules (Weber A17291, Etiflex S-103096; 200 dpi only), and on some pages it claims a real
+        /// Code 128 at every resolution, hiding it (A17291 page 6033). Such a lane is re-read with only the job's
+        /// symbologies. A wrongly linked barcode is in the template's symbology, or carries a CSV value, so it is
+        /// never excluded here.
+        /// </summary>
+        private bool IsMisread(int i, DecodedBarcode b) =>
+            _formats.Count > 0 && !_formats.Contains(b.Format) && ColumnOf(_rows[i], Clean(b.Value)) is null;
+
+        // Barcodes of reading i that are checked: not static artwork and not misreads.
+        private IEnumerable<DecodedBarcode> Variable(int i) =>
+            Readings[i].Barcodes.Where(b => !_static.Contains(Clean(b.Value)) && !IsMisread(i, b));
+
+        private int Misreads(int i) =>
+            Readings[i].Barcodes.Count(b => !_static.Contains(Clean(b.Value)) && IsMisread(i, b));
 
         /// <summary>
         /// Lane centres from barcode positions across the checked rows: the per-lane median of barcodes equal to
@@ -251,7 +283,7 @@ public static class CsvVerifier
                 foreach (var k in UncoveredLanes(row))
                 {
                     var expected = Expected(row, k);
-                    var hits = Variable(Readings[i]).Where(b => Clean(b.Value) == expected).ToList();
+                    var hits = Variable(i).Where(b => Clean(b.Value) == expected).ToList();
                     if (hits.Count == 1) samples[k - 1].Add(hits[0].CentreX);
                 }
             }
@@ -264,7 +296,7 @@ public static class CsvVerifier
             for (var i = 0; i < _rows.Count; i++)
             {
                 var lanes = UncoveredLanes(_rows[i]).ToList();
-                var codes = Variable(Readings[i]).OrderBy(b => b.CentreX).ToList();
+                var codes = Variable(i).OrderBy(b => b.CentreX).ToList();
                 if (codes.Count != lanes.Count) continue;
                 for (var n = 0; n < lanes.Count; n++) samples[lanes[n] - 1].Add(codes[n].CentreX);
             }
@@ -310,7 +342,7 @@ public static class CsvVerifier
 
             // Fewer than two lanes located: divide the span between the outermost barcode centres equally,
             // or the page width when there is no span.
-            var xs = Readings.SelectMany(Variable).Select(b => (double)b.CentreX).ToList();
+            var xs = Enumerable.Range(0, Readings.Length).SelectMany(Variable).Select(b => (double)b.CentreX).ToList();
             var width = Readings.Max(r => r.PageWidth);
             for (var i = 0; i < _lanes; i++)
             {
@@ -337,7 +369,7 @@ public static class CsvVerifier
         }
 
         public List<int> MissingLanes(int i) =>
-            UncoveredLanes(_rows[i]).Where(k => !Variable(Readings[i]).Any(b => LaneAt(b.CentreX) == k)).ToList();
+            UncoveredLanes(_rows[i]).Where(k => !Variable(i).Any(b => LaneAt(b.CentreX) == k)).ToList();
 
         public VerificationReport Classify(
             Func<VerificationOutcome, string, int, IReadOnlyList<LaneFinding>?, IReadOnlyList<RowProblem>?, VerificationReport> report)
@@ -356,7 +388,7 @@ public static class CsvVerifier
                     t.Expected++;
 
                     // A. Barcodes: every variable barcode in the band must equal Kolom_k; each other one is wrong.
-                    var inBand = Variable(reading).Where(b => LaneAt(b.CentreX) == k).OrderBy(b => b.CentreX).ToList();
+                    var inBand = Variable(i).Where(b => LaneAt(b.CentreX) == k).OrderBy(b => b.CentreX).ToList();
                     if (inBand.Count == 0)
                     {
                         t.NotRead++;
@@ -392,6 +424,7 @@ public static class CsvVerifier
             }
 
             var lanes = tally.Select(t => t.ToFinding()).ToList();
+            var misreads = Enumerable.Range(0, _rows.Count).Sum(Misreads);
             var blocking = tally.Where(t => t.IsBlocking).Select(t => t.Summary).ToList();
             // Blocking problems (wrong, text-wrong, not-read in a lane that was never read) before warnings.
             bool Blocks(RowProblem p) => p.Kind is "wrong" or "text-wrong" || (p.Kind == "not-read" && tally[p.Lane - 1].NeverRead);
@@ -417,9 +450,14 @@ public static class CsvVerifier
                     ? $"Passed with warnings: {_rows.Count} rows checked, {string.Join(", ", warnings)}"
                     : $"Passed: {_rows.Count} rows checked, all barcodes and printed numbers match the CSV";
                 if (_static.Count > 0) headline += $" (ignored static barcode {string.Join(", ", StaticBarcodes)})";
+                if (misreads > 0) headline += $" (ignored {Plural(misreads, "misread", "misreads")} in another symbology)";
             }
 
-            return report(outcome, headline, _rows.Count, lanes, examples) with { StaticBarcodes = StaticBarcodes };
+            return report(outcome, headline, _rows.Count, lanes, examples) with
+            {
+                StaticBarcodes = StaticBarcodes,
+                IgnoredMisreads = misreads
+            };
         }
     }
 
