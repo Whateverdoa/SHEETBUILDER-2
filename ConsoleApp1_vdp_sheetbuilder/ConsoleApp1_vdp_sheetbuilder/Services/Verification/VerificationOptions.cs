@@ -10,4 +10,6 @@ public class VerificationOptions
     public string[] CoveringBackgrounds { get; set; } = new[] { "stans.pdf" };
     public int QuickRows { get; set; } = 10;
     public int LookupTimeoutSeconds { get; set; } = 3;
+    /// <summary>Max wait for a miss-triggered job-folder index refresh (a full Cerm scan takes ~10 s).</summary>
+    public int IndexRefreshWaitSeconds { get; set; } = 20;
 }

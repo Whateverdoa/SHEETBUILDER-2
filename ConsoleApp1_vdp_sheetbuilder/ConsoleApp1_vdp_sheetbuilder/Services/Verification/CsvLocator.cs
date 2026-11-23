@@ -6,7 +6,8 @@ public record CsvLookupResult(string Status, string? CsvPath, IReadOnlyList<stri
 
 /// <summary>
 /// Finds the CSV a VDP PDF was made from: &lt;root&gt;/&lt;customer&gt;/&lt;format&gt;/&lt;job folder&gt;/csv/*.csv.
-/// Only directories are enumerated (the share is a network mount) and the token is honoured between listings.
+/// Job folders come from a cached <see cref="CermJobIndex"/>; only &lt;job folder&gt;/csv/ is listed live.
+/// Every share access on the request path sits behind a timed wait, so Locate never hangs on the mount.
 /// </summary>
 public static class CsvLocator
 {
@@ -15,13 +16,19 @@ public static class CsvLocator
     private static readonly Regex RunRx = new(@"vdp[ _-]?(\d+)(?!\d*x)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex CopySuffixRx = new(@"\s*\(\d+\)\s*(?=\.pdf$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private const string TimedOut = "Lookup timed out; browse Cerm to pick the CSV.";
+    private const string Cancelled = "Lookup cancelled.";
+
     private static CsvLookupResult NotFound(string msg, string? nearest = null)
         => new("not-found", null, Array.Empty<string>(), nearest, msg);
 
+    /// <summary>Uncached convenience overload: builds a throw-away index (a full scan) per call.</summary>
     public static CsvLookupResult Locate(string uploadedFileName, VerificationOptions options, CancellationToken ct)
+        => Locate(uploadedFileName, options, new CermJobIndex(options), ct);
+
+    public static CsvLookupResult Locate(string uploadedFileName, VerificationOptions options, CermJobIndex index, CancellationToken ct)
     {
-        var name = Path.GetFileName(uploadedFileName ?? string.Empty);
-        name = CopySuffixRx.Replace(name, string.Empty);
+        var name = CopySuffixRx.Replace(Path.GetFileName(uploadedFileName ?? string.Empty), string.Empty);
         var jm = JobRx.Match(name);
         if (!jm.Success)
         {
@@ -32,35 +39,40 @@ public static class CsvLocator
         var rm = RunRx.Match(name);
         if (rm.Success) run = int.Parse(rm.Groups[1].Value);
 
+        if (ct.IsCancellationRequested) return NotFound(Cancelled);
+
         var root = Path.GetFullPath(options.CermRoot);
-        if (!Directory.Exists(root))
+        var folders = index.FindJobFolders(job);
+        if (folders.Count == 0)
         {
-            return NotFound($"Cerm folder not available: {options.CermRoot}");
-        }
-
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, options.LookupTimeoutSeconds)));
-        var token = cts.Token;
-
-        var matches = new List<string>();      // csv full paths
-        var jobFolders = new List<string>();   // job folders that exist
-        try
-        {
-            foreach (var customer in Dirs(root, token))
-            foreach (var format in Dirs(customer, token))
-            foreach (var jobDir in Dirs(format, token))
+            // never built, or the job is newer than the index: refresh (shared) and look again
+            try
             {
-                if (!IsJobFolder(Path.GetFileName(jobDir), job)) continue;
-                jobFolders.Add(jobDir);
-                matches.AddRange(CsvsIn(jobDir, run, token));
+                index.RefreshAsync(ct)
+                    .WaitAsync(TimeSpan.FromSeconds(Math.Max(1, options.IndexRefreshWaitSeconds)), ct)
+                    .GetAwaiter().GetResult();
             }
-        }
-        catch (OperationCanceledException)
-        {
-            return NotFound("Lookup timed out; browse Cerm to pick the CSV.");
+            catch (TimeoutException) { return NotFound(TimedOut); }
+            catch (OperationCanceledException) { return NotFound(Cancelled); }
+            if (index.RootAvailable == false)
+            {
+                return NotFound($"Cerm folder not available: {options.CermRoot}");
+            }
+            folders = index.FindJobFolders(job);
         }
 
         string Rel(string p) => Path.GetRelativePath(root, p).Replace(Path.DirectorySeparatorChar, '/');
+
+        List<string> matches;
+        try
+        {
+            matches = Task.Run(() =>
+                    folders.SelectMany(f => CsvsIn(index.Fs, Path.Combine(root, f), run)).ToList())
+                .WaitAsync(TimeSpan.FromSeconds(Math.Max(1, options.LookupTimeoutSeconds)), ct)
+                .GetAwaiter().GetResult();
+        }
+        catch (TimeoutException) { return NotFound(TimedOut); }
+        catch (OperationCanceledException) { return NotFound(Cancelled); }
 
         if (matches.Count == 1)
         {
@@ -71,48 +83,27 @@ public static class CsvLocator
             return new CsvLookupResult("ambiguous", null, matches.Select(Rel).ToList(), null,
                 "Several CSVs match; pick one.");
         }
-        var nearest = jobFolders.Count > 0 ? Rel(jobFolders[0]) : null;
-        return NotFound(jobFolders.Count > 0
+        return NotFound(folders.Count > 0
             ? "Job folder found but no matching CSV in its csv folder."
-            : $"No job folder starting with {job} found on Cerm.", nearest);
+            : $"No job folder starting with {job} found on Cerm.",
+            folders.Count > 0 ? folders[0] : null);
     }
 
-    private static bool IsJobFolder(string folder, string job)
-        => folder.StartsWith(job, StringComparison.OrdinalIgnoreCase)
-           && (folder.Length == job.Length || !char.IsDigit(folder[job.Length]));
-
-    private static IEnumerable<string> Dirs(string path, CancellationToken ct)
+    private static List<string> CsvsIn(CermFs fs, string jobDir, int? run)
     {
-        ct.ThrowIfCancellationRequested();
-        try
-        {
-            return Directory.EnumerateDirectories(path)
-                .Where(d => !Path.GetFileName(d).StartsWith('.'))
-                .ToList();
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            return Array.Empty<string>();
-        }
-    }
-
-    private static IEnumerable<string> CsvsIn(string jobDir, int? run, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        string csvDir;
         List<string> files;
         try
         {
-            csvDir = Directory.EnumerateDirectories(jobDir)
-                .FirstOrDefault(d => string.Equals(Path.GetFileName(d), "csv", StringComparison.OrdinalIgnoreCase)) ?? "";
-            if (csvDir.Length == 0) return Array.Empty<string>();
-            files = Directory.EnumerateFiles(csvDir)
-                .Where(f => f.EndsWith(".csv", StringComparison.OrdinalIgnoreCase) && !Path.GetFileName(f).StartsWith('.'))
+            var csvDir = fs.Dirs(jobDir)
+                .FirstOrDefault(d => string.Equals(Path.GetFileName(d), "csv", StringComparison.OrdinalIgnoreCase));
+            if (csvDir == null) return new List<string>();
+            files = fs.Files(csvDir)
+                .Where(f => f.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
                 .ToList();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            return Array.Empty<string>();
+            return new List<string>();
         }
 
         int? RunOf(string f)
@@ -121,10 +112,7 @@ public static class CsvLocator
             return m.Success ? int.Parse(m.Groups[1].Value) : null;
         }
 
-        if (run.HasValue)
-        {
-            return files.Where(f => RunOf(f) == run.Value).ToList();
-        }
+        if (run.HasValue) return files.Where(f => RunOf(f) == run.Value).ToList();
         if (files.Count == 1) return files;
         return files.Where(f => RunOf(f) == null).ToList();
     }

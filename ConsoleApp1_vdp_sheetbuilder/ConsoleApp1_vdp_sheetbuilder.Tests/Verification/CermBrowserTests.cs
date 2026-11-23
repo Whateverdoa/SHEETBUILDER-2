@@ -33,4 +33,18 @@ public class CermBrowserTests : IDisposable
     [InlineData("a/../../x")]
     public void Browse_RejectsPathOutsideRoot(string rel)
         => Assert.Throws<UnauthorizedAccessException>(() => CermBrowser.List(_root, rel));
+
+    [Fact]
+    public void Browse_LeadingSlash_StaysConfinedToRoot()
+    {
+        // "/etc" is read as <root>/etc, never the real /etc
+        Assert.ThrowsAny<IOException>(() => CermBrowser.List(_root, "/etc"));
+    }
+
+    [Fact]
+    public void Browse_AbsoluteLookingPath_StaysConfinedOrRejected()
+    {
+        try { Assert.Empty(CermBrowser.List(_root, "C:/x")); }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException) { }
+    }
 }

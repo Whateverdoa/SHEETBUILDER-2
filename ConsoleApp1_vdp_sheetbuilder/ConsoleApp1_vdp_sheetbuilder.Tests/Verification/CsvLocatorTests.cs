@@ -78,14 +78,14 @@ public class CsvLocatorTests : IDisposable
     }
 
     [Fact]
-    public void Locate_TimesOut()
+    public void Locate_CancelledToken_ReportsCancelled()
     {
         Csv("C/F/916202_612503/csv/916202_612503 VDP_1.csv");
         using var cts = new CancellationTokenSource();
         cts.Cancel();
         var r = CsvLocator.Locate("916202_1 x_VDP_1.pdf", Opts(), cts.Token);
         Assert.Equal("not-found", r.Status);
-        Assert.Contains("timed out", r.Message);
+        Assert.Contains("cancelled", r.Message);
     }
 
     [Fact]
@@ -93,5 +93,72 @@ public class CsvLocatorTests : IDisposable
     {
         var r = CsvLocator.Locate("hello.pdf", Opts(), CancellationToken.None);
         Assert.Equal("not-found", r.Status);
+    }
+
+    [Fact]
+    public void Locate_JobPrefixCollision_DoesNotMatch()
+    {
+        Csv("C/F/9162021_x/csv/9162021_x VDP_1.csv");
+        var r = CsvLocator.Locate("916202_1 x_VDP_1.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("not-found", r.Status);
+        Assert.Null(r.NearestFolder);
+    }
+
+    private static CermFs Blocking(ManualResetEventSlim release)
+        => new(_ => { release.Wait(); return Array.Empty<string>(); }, _ => Array.Empty<string>());
+
+    [Fact]
+    public void Locate_ReturnsWithinTimeout_WhenIndexScanHangs()
+    {
+        using var release = new ManualResetEventSlim();
+        var o = new VerificationOptions { CermRoot = _root, IndexRefreshWaitSeconds = 1, LookupTimeoutSeconds = 1 };
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var r = CsvLocator.Locate("916202_1 x_VDP_1.pdf", o, new CermJobIndex(o, Blocking(release)), CancellationToken.None);
+        sw.Stop();
+        release.Set();
+        Assert.Equal("not-found", r.Status);
+        Assert.Contains("timed out", r.Message);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(4), sw.Elapsed.ToString());
+    }
+
+    [Fact]
+    public void Locate_ReturnsWithinTimeout_WhenCsvListingHangs()
+    {
+        Csv("C/F/916202_612503/csv/916202_612503 VDP_1.csv");
+        using var release = new ManualResetEventSlim();
+        var o = new VerificationOptions { CermRoot = _root, IndexRefreshWaitSeconds = 5, LookupTimeoutSeconds = 1 };
+        // real directory listing for the index, hanging file listing for the csv folder
+        var fs = new CermFs(CermFs.Real.Dirs, p => { release.Wait(); return Array.Empty<string>(); });
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var r = CsvLocator.Locate("916202_1 x_VDP_1.pdf", o, new CermJobIndex(o, fs), CancellationToken.None);
+        sw.Stop();
+        release.Set();
+        Assert.Contains("timed out", r.Message);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(4), sw.Elapsed.ToString());
+    }
+
+    [Fact]
+    public void Locate_FindsJobCreatedAfterIndexWasBuilt()
+    {
+        var o = Opts();
+        var index = new CermJobIndex(o);
+        index.RefreshAsync().Wait();
+        Assert.Empty(index.FindJobFolders("916202"));
+        Csv("C/F/916202_612503/csv/916202_612503 VDP_1.csv");
+        var r = CsvLocator.Locate("916202_1 x_VDP_1.pdf", o, index, CancellationToken.None);
+        Assert.Equal("found", r.Status);
+    }
+
+    [Fact]
+    public void Locate_UsesCachedIndex_WithoutRescanOnHit()
+    {
+        Csv("C/F/916202_612503/csv/916202_612503 VDP_1.csv");
+        var o = Opts();
+        var scans = 0;
+        var fs = new CermFs(p => { if (p == Path.GetFullPath(_root)) Interlocked.Increment(ref scans); return CermFs.Real.Dirs(p); }, CermFs.Real.Files);
+        var index = new CermJobIndex(o, fs);
+        Assert.Equal("found", CsvLocator.Locate("916202_1 x_VDP_1.pdf", o, index, CancellationToken.None).Status);
+        Assert.Equal("found", CsvLocator.Locate("916202_1 x_VDP_1.pdf", o, index, CancellationToken.None).Status);
+        Assert.Equal(1, scans);
     }
 }
