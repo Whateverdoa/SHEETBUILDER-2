@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using ConsoleApp1_vdp_sheetbuilder.Services.Imposition;
+using ConsoleApp1_vdp_sheetbuilder.Tests.Infrastructure;
 using iText.Kernel.Pdf;
 using iText.Kernel.Pdf.Xobject;
 using PageSize = iText.Kernel.Geom.PageSize;
@@ -25,14 +26,18 @@ public sealed class RepeatedLabelSharingTests : IDisposable
         try { Directory.Delete(_dir, recursive: true); } catch (IOException) { }
     }
 
-    [Fact]
-    public void IdenticalLabels_ShareOneForm_ButLabelsWithDifferentResourcesDoNot()
+    [Theory]
+    [InlineData("itext")]
+    [InlineData("qpdf")]
+    public void IdenticalLabels_ShareOneForm_ButLabelsWithDifferentResourcesDoNot(string engineName)
     {
+        if (!TestEngines.IsAvailable(engineName)) return; // native helper not built on this machine
+
         var source = Path.Combine(_dir, "source.pdf");
         CreateSource(source);
         var output = Path.Combine(_dir, "output.pdf");
 
-        var engine = new ITextImpositionEngine();
+        var engine = TestEngines.Create(engineName);
         using (var src = engine.OpenSource(source))
         {
             src.Impose(ImpositionPlanner.Create(src.PageBoxes, 0, reverseOrder: false), output);

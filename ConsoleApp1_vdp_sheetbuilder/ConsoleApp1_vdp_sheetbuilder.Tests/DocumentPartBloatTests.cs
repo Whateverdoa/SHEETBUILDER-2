@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Threading.Tasks;
 using ConsoleApp1_vdp_sheetbuilder.Services;
+using ConsoleApp1_vdp_sheetbuilder.Tests.Infrastructure;
 using ConsoleApp1_vdp_sheetbuilder.Services.Imposition;
 using iText.Kernel.Pdf;
 using PageSize = iText.Kernel.Geom.PageSize;
@@ -31,14 +32,18 @@ public sealed class DocumentPartBloatTests : IDisposable
     }
 
     [Theory]
-    [InlineData("Norm", 0)]
-    [InlineData("Rev", 180)]
-    public async Task Output_ContainsOnlyVisiblePages_WhenSourceHasDocumentParts(string order, int rotation)
+    [InlineData("Norm", 0, "itext")]
+    [InlineData("Rev", 180, "itext")]
+    [InlineData("Norm", 0, "qpdf")]
+    [InlineData("Rev", 180, "qpdf")]
+    public async Task Output_ContainsOnlyVisiblePages_WhenSourceHasDocumentParts(string order, int rotation, string engine)
     {
+        if (!TestEngines.IsAvailable(engine)) return; // native helper not built on this machine
+
         var sourcePath = Path.Combine(_workDir, "vdp-source.pdf");
         CreatePdfWithDocumentParts(sourcePath, SourcePageCount);
 
-        var service = new PdfProcessingService(new TestWebHostEnvironment(), new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance);
+        var service = new PdfProcessingService(new TestWebHostEnvironment(), TestEngines.Create(engine), NullLogger<PdfProcessingService>.Instance);
         var progress = new ProgressService(NullLogger<ProgressService>.Instance);
         var jobId = progress.CreateJob();
 

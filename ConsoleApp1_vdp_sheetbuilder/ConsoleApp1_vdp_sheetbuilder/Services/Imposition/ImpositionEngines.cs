@@ -6,10 +6,13 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services.Imposition
         public const string DefaultName = "itext";
 
         /// <summary>
-        /// Unknown names fall back to iText with a warning: a typo in configuration must never stop
-        /// the press, and iText is the proven engine.
+        /// Unknown names, or an engine that cannot start (e.g. the qpdf helper is missing), fall back
+        /// to iText with a warning: a configuration mistake must never stop the press, and iText is
+        /// the proven engine.
         /// </summary>
-        public static IImpositionEngine Create(string? configuredName, ILogger logger, bool stripEskoMetadata = false)
+        /// <param name="qpdfHelperPath">Path to native/qpdf-imposer's binary; defaults to next to the app.</param>
+        public static IImpositionEngine Create(string? configuredName, ILogger logger, bool stripEskoMetadata = false,
+            string? qpdfHelperPath = null)
         {
             var name = string.IsNullOrWhiteSpace(configuredName) ? DefaultName : configuredName.Trim().ToLowerInvariant();
 
@@ -17,8 +20,22 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services.Imposition
             {
                 case "itext":
                     return new ITextImpositionEngine(stripEskoMetadata);
+                case "qpdf":
+                    var helper = string.IsNullOrWhiteSpace(qpdfHelperPath)
+                        ? Path.Combine(AppContext.BaseDirectory, QpdfImpositionEngine.HelperFileName)
+                        : qpdfHelperPath;
+                    try
+                    {
+                        return new QpdfImpositionEngine(helper);
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        logger.LogWarning("Imposition engine 'qpdf' selected but helper {Helper} was not found; falling back to '{Default}'.",
+                            helper, DefaultName);
+                        return new ITextImpositionEngine(stripEskoMetadata);
+                    }
                 default:
-                    logger.LogWarning("Unknown imposition engine '{Engine}' in Imposition:Engine; falling back to '{Default}'. Known engines: itext.",
+                    logger.LogWarning("Unknown imposition engine '{Engine}' in Imposition:Engine; falling back to '{Default}'. Known engines: itext, qpdf.",
                         configuredName, DefaultName);
                     return new ITextImpositionEngine(stripEskoMetadata);
             }

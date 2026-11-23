@@ -23,7 +23,8 @@ builder.Services.AddSwaggerGen();
 // The PDF library behind the service is chosen by "Imposition:Engine" (default: itext)
 builder.Services.AddSingleton<IImpositionEngine>(sp => ImpositionEngines.Create(
     builder.Configuration["Imposition:Engine"], sp.GetRequiredService<ILoggerFactory>().CreateLogger("Imposition"),
-    stripEskoMetadata: builder.Configuration.GetValue("Imposition:StripEskoMetadata", false)));
+    stripEskoMetadata: builder.Configuration.GetValue("Imposition:StripEskoMetadata", false),
+    qpdfHelperPath: builder.Configuration["Imposition:QpdfHelperPath"]));
 builder.Services.AddScoped<IPdfProcessingService, PdfProcessingService>();
 
 // Register progress service as singleton for job tracking across requests

@@ -25,3 +25,6 @@ sheetbuilder-frontend/.eslintcache
 ConsoleApp1_vdp_sheetbuilder/**/Data/*.db
 ConsoleApp1_vdp_sheetbuilder/**/Data/*.db-*
 ConsoleApp1_vdp_sheetbuilder/**/wwwroot/Reports/
+
+# Native qpdf imposition helper (built locally with make)
+native/qpdf-imposer/sheetbuilder-qpdf

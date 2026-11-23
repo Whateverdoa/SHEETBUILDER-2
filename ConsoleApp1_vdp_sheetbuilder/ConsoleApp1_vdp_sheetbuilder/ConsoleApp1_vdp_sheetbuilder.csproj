@@ -26,4 +26,8 @@
 <!--      <PackageReference Include="xunit" Version="2.9.2" />-->
     </ItemGroup>
 
+  <!-- Native qpdf backend (Imposition:Engine = "qpdf"); build with `make -C native/qpdf-imposer`. -->
+  <ItemGroup Condition="Exists('../../native/qpdf-imposer/sheetbuilder-qpdf')">
+    <None Include="../../native/qpdf-imposer/sheetbuilder-qpdf" Link="sheetbuilder-qpdf" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>
