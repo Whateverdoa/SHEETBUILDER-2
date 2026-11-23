@@ -132,7 +132,10 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 var cleanFileName = $"{Path.GetFileNameWithoutExtension(originalFileName)}_{postfix}{Path.GetExtension(originalFileName)}";
 
                 // The source must still exist here: verification reads the uploaded VDP PDF, not the sheets.
-                var report = Verify(sourceFilePath, response.InputPages, csvPath, mode, progress);
+                var report = Verify(sourceFilePath, response.InputPages, csvPath, mode, progress) with
+                {
+                    CsvPath = RelativeCsvPath(csvPath)
+                };
                 // The record is keyed by job and names the physical output: clean names repeat across jobs.
                 var storedFileName = Path.GetFileName(outputFilePath);
                 await StoreAsync(jobId, csvPath, storedFileName, report);
@@ -167,6 +170,20 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             }
 
             return response;
+        }
+
+        // Reports name the CSV relative to CermRoot so no absolute server path reaches the browser.
+        private string? RelativeCsvPath(string? csvPath)
+        {
+            if (string.IsNullOrWhiteSpace(csvPath)) return null;
+            var root = _verification.CermRoot;
+            if (!string.IsNullOrWhiteSpace(root))
+            {
+                var relative = Path.GetRelativePath(root, csvPath);
+                if (!relative.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(relative))
+                    return relative.Replace('\\', '/');
+            }
+            return Path.GetFileName(csvPath);
         }
 
         private VerificationReport Verify(string sourceFilePath, int pdfPages, string? csvPath, VerificationMode mode, JobProgress? progress)

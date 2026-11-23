@@ -33,4 +33,7 @@ public record VerificationReport(
     /// is no CSV column of its row (ZXing finds EAN-8 in printed text and QR modules).
     /// </summary>
     public int IgnoredMisreads { get; init; }
+
+    /// <summary>The CSV this report was checked against, relative to the Cerm root with '/' separators (null when none).</summary>
+    public string? CsvPath { get; init; }
 }

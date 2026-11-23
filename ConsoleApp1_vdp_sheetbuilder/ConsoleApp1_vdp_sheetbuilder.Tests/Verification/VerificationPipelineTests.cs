@@ -254,6 +254,18 @@ public sealed class VerificationPipelineTests : IDisposable
         Assert.NotNull(stored);
         Assert.Equal("Blocked", stored!.Outcome);
         Assert.Equal(csv, stored.CsvPath);
+        // The report names the CSV relative to CermRoot, never the absolute server path.
+        Assert.Equal("Klant/Formaat/J1/csv/J1_vdp1.csv", end.Result.Verification.CsvPath);
+    }
+
+    [Fact]
+    public async Task NoCsv_ReportHasNoCsvPath()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+        var start = await StartAsync(client, Form(MatchingPdf(), "J1_vdp1.pdf", null));
+        var end = await WaitForEndAsync(client, start.JobId!);
+        Assert.Null(end.Result!.Verification!.CsvPath);
     }
 
     [Fact]
