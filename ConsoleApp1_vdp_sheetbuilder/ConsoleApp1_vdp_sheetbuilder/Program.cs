@@ -49,6 +49,12 @@ builder.Services.AddDbContext<SheetBuilderDbContext>(options =>
 // Register job history service
 builder.Services.AddSingleton<IJobHistoryService, JobHistoryService>();
 
+// Verification of generated sheets against the CSV
+builder.Services.Configure<ConsoleApp1_vdp_sheetbuilder.Services.Verification.VerificationOptions>(
+    builder.Configuration.GetSection("Verification"));
+builder.Services.AddScoped<ConsoleApp1_vdp_sheetbuilder.Services.Verification.IJobVerificationStore,
+    ConsoleApp1_vdp_sheetbuilder.Services.Verification.JobVerificationStore>();
+
 // Configure reporting options
 builder.Services.Configure<ReportingOptions>(builder.Configuration.GetSection("Reporting"));
 

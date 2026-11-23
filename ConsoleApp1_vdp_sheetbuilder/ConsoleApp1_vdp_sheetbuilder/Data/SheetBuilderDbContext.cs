@@ -13,6 +13,7 @@ public class SheetBuilderDbContext : DbContext
     public DbSet<JobHistoryEntity> JobHistory { get; set; }
     public DbSet<CleanupHistoryEntity> CleanupHistory { get; set; }
     public DbSet<DailyStatsEntity> DailyStats { get; set; }
+    public DbSet<JobVerificationEntity> JobVerification { get; set; }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -36,6 +37,14 @@ public class SheetBuilderDbContext : DbContext
         modelBuilder.Entity<DailyStatsEntity>()
             .HasIndex(d => d.Date)
             .IsUnique();
+
+        // JobVerification indexes (keep in sync with the raw DDL in DatabaseInitializer)
+        modelBuilder.Entity<JobVerificationEntity>()
+            .HasIndex(v => v.JobId)
+            .IsUnique();
+
+        modelBuilder.Entity<JobVerificationEntity>()
+            .HasIndex(v => v.OutputFileName);
 
         // CleanupHistory indexes
         modelBuilder.Entity<CleanupHistoryEntity>()
