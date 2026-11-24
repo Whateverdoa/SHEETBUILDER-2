@@ -86,6 +86,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             var stopwatch = Stopwatch.StartNew();
             var response = new PdfProcessingResponse();
             string? outputFilePath = null;
+            mode = VerificationModes.Normalize(mode);
 
             try
             {
@@ -132,7 +133,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 var cleanFileName = $"{Path.GetFileNameWithoutExtension(originalFileName)}_{postfix}{Path.GetExtension(originalFileName)}";
 
                 // The source must still exist here: verification reads the uploaded VDP PDF, not the sheets.
-                var report = Verify(sourceFilePath, response.InputPages, csvPath, mode, progress) with
+                var approvals = await LoadApprovalsAsync(jobId, csvPath, mode);
+                var report = Verify(sourceFilePath, response.InputPages, csvPath, mode, progress, approvals) with
                 {
                     CsvPath = RelativeCsvPath(csvPath)
                 };
@@ -186,7 +188,28 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             return Path.GetFileName(csvPath);
         }
 
-        private VerificationReport Verify(string sourceFilePath, int pdfPages, string? csvPath, VerificationMode mode, JobProgress? progress)
+        /// <summary>
+        /// The fixed-barcode approvals of the job's customer/format scope. When they cannot be read the job is
+        /// verified without any (fail closed: an unconfirmed fixed barcode then blocks).
+        /// </summary>
+        private async Task<IReadOnlyCollection<FixedBarcodeApproval>> LoadApprovalsAsync(string jobId, string? csvPath, VerificationMode mode)
+        {
+            if (mode == VerificationMode.Off || string.IsNullOrWhiteSpace(csvPath)) return Array.Empty<FixedBarcodeApproval>();
+            var scope = CermScope.For(_verification.CermRoot, csvPath, jobId);
+            try
+            {
+                return await _verificationStore.GetApprovalsAsync(scope);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Fixed-barcode approvals for {Scope} could not be read; verifying job {JobId} without them",
+                    scope, jobId);
+                return Array.Empty<FixedBarcodeApproval>();
+            }
+        }
+
+        private VerificationReport Verify(string sourceFilePath, int pdfPages, string? csvPath, VerificationMode mode,
+            JobProgress? progress, IReadOnlyCollection<FixedBarcodeApproval> approvals)
         {
             VerificationReport Ended(VerificationOutcome outcome, string headline, int csvRows = 0) =>
                 new(outcome, headline, mode, csvRows, pdfPages, 0, Array.Empty<LaneFinding>(), Array.Empty<RowProblem>());
@@ -215,7 +238,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 var stopwatch = Stopwatch.StartNew();
                 var report = CsvVerifier.Verify(csv, () => _inspectors.Open(sourceFilePath), mode, _verification,
                     (done, total) => progress?.Verifying(done, total, stopwatch.Elapsed),
-                    Math.Max(1, _verification.MaxDegreeOfParallelism));
+                    Math.Max(1, _verification.MaxDegreeOfParallelism), approvals);
                 _logger.LogInformation("🔎 Verification {Outcome} in {Seconds:F1}s ({Mode}, {Rows} rows): {Headline}",
                     report.Outcome, stopwatch.Elapsed.TotalSeconds, mode, report.RowsChecked, report.Headline);
                 return report;

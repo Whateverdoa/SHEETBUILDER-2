@@ -466,4 +466,33 @@ public class JobVerificationStoreTests : IDisposable
         Assert.Empty(await store.GetApprovalsAsync("Weber/40x30"));
         Assert.Empty(await store.GetApprovalsAsync("job:j1"));
     }
+    [Fact]
+    public async Task Confirm_ScopeKeptAsGiven_TrailingSpaceIsAnotherScope()
+    {
+        using var scope = await InitScope();
+        var store = scope.ServiceProvider.GetRequiredService<IJobVerificationStore>();
+        await store.SaveAsync("j1", null, "a.pdf", FixedReport());
+
+        Assert.Equal(ConfirmFixedStatus.Released,
+            (await store.ConfirmFixedBarcodesAsync("j1", "Weber/40x25 ", "Mike", "fixed artwork on every label")).Status);
+
+        Assert.Single(await store.GetApprovalsAsync("Weber/40x25 "));
+        Assert.Empty(await store.GetApprovalsAsync("Weber/40x25"));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" \t ")]
+    public async Task Confirm_NullOrBlankScope_Invalid(string? blank)
+    {
+        using var scope = await InitScope();
+        var store = scope.ServiceProvider.GetRequiredService<IJobVerificationStore>();
+        await store.SaveAsync("j1", null, "a.pdf", FixedReport());
+
+        Assert.Equal(ConfirmFixedStatus.Invalid,
+            (await store.ConfirmFixedBarcodesAsync("j1", blank!, "Mike", "fixed artwork on every label")).Status);
+        Assert.Equal(0L, await ConfirmationRows());
+        Assert.Empty(await store.GetApprovalsAsync(blank!));
+    }
 }

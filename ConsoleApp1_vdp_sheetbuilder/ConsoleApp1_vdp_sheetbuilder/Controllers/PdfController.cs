@@ -53,7 +53,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
         /// </summary>
         private string? ResolveVerification(PdfProcessingRequest request, out string? csvPath, out VerificationMode mode)
         {
-            mode = request.VerificationMode ?? _verification.DefaultMode;
+            // Legacy Quick/Full (old browsers, old config) run as Rolls.
+            mode = VerificationModes.Normalize(request.VerificationMode ?? _verification.DefaultMode);
             csvPath = null;
             if (string.IsNullOrWhiteSpace(request.CsvPath)) return null;
 
@@ -346,13 +347,16 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
         private static bool IsBlockedResult(PdfProcessingResponse result) =>
             result.DownloadLocked || result.Verification?.Outcome == VerificationOutcome.Blocked;
 
-        /// <summary>For a job whose result was blocked: true unless the stored record shows an override (fail closed).</summary>
+        /// <summary>
+        /// For a job whose result was blocked: true unless the stored record is no longer locked (an override, or a
+        /// fixed-barcode confirmation that released it). No record or an unreadable store keeps it locked (fail closed).
+        /// </summary>
         private async Task<bool> IsStillLockedAsync(string jobId)
         {
             try
             {
                 var stored = await _verificationStore.GetByJobAsync(jobId);
-                return stored?.OverrideAt == null;
+                return stored is null || IsLocked(stored);
             }
             catch (Exception ex)
             {

@@ -59,13 +59,14 @@ public sealed class VerificationPipelineTests : IDisposable
 
     /// <summary>VDP PDF: page r has, per lane k (left to right), a Code 128 and the printed value.
     /// valueOf(r, k) decides what is printed in lane k of page r.</summary>
-    private static void WriteVdpPdf(string path, Func<int, int, string> valueOf)
+    /// <param name="fixedValue">When set, every label also carries this Code 128 above its own barcode (fixed artwork).</param>
+    private static void WriteVdpPdf(string path, Func<int, int, string> valueOf, string? fixedValue = null)
     {
         using var doc = new PdfDocument(new PdfWriter(path));
         var font = PdfFontFactory.CreateFont(StandardFonts.HELVETICA);
         for (var r = 1; r <= Pages; r++)
         {
-            var page = doc.AddNewPage(new iText.Kernel.Geom.PageSize(595, 200));
+            var page = doc.AddNewPage(new iText.Kernel.Geom.PageSize(595, fixedValue == null ? 200 : 320));
             var canvas = new PdfCanvas(page);
             for (var k = 1; k <= Lanes; k++)
             {
@@ -75,17 +76,35 @@ public sealed class VerificationPipelineTests : IDisposable
                 bc.SetCode(value); bc.SetCodeType(Barcode128.CODE128); bc.SetBarHeight(50); bc.SetX(1.4f); bc.SetFont(null);
                 canvas.AddXObjectAt(bc.CreateFormXObject(ColorConstants.BLACK, null, doc), x, 90);
                 canvas.BeginText().SetFontAndSize(font, 12).MoveText(x, 60).ShowText(value).EndText();
+                if (fixedValue != null)
+                {
+                    var fixedCode = new Barcode128(doc);
+                    fixedCode.SetCode(fixedValue); fixedCode.SetCodeType(Barcode128.CODE128); fixedCode.SetBarHeight(50);
+                    fixedCode.SetX(1.4f); fixedCode.SetFont(null);
+                    canvas.AddXObjectAt(fixedCode.CreateFormXObject(ColorConstants.BLACK, null, doc), x, 220);
+                }
             }
         }
     }
 
-    private string WriteCsv(string name = "J1_vdp1.csv")
+    private string WriteCsv(string name = "J1_vdp1.csv", string folder = "Klant/Formaat/J1/csv")
     {
         var sb = new StringBuilder("Kolom_1,pdf_1,omschrijving_1,Kolom_2,pdf_2,omschrijving_2\n");
         for (var r = 1; r <= Pages; r++)
             sb.Append($"{V(r, 1)},leeg.pdf,rol 1,{V(r, 2)},leeg.pdf,rol 2\n");
-        var path = Path.Combine(_cermRoot, "Klant", "Formaat", "J1", "csv", name);
+        var dir = Path.Combine(_cermRoot, folder);
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, name);
         File.WriteAllText(path, sb.ToString());
+        return path;
+    }
+
+    private const string FixedValue = "ORD5001";
+
+    private string FixedPdf(string name = "J1_vdp1.pdf")
+    {
+        var path = Path.Combine(_work, name);
+        WriteVdpPdf(path, V, FixedValue);
         return path;
     }
 
@@ -552,5 +571,186 @@ public sealed class VerificationPipelineTests : IDisposable
         Assert.Equal(VerificationOutcome.Blocked, end.Result.Verification!.Outcome);
         Assert.StartsWith("Verification could not run: ", end.Result.Verification.Headline);
         Assert.Equal("Blocked", (await Stored(app, start.JobId!))!.Outcome);
+    }
+    // ---------- legacy modes, fixed-barcode approvals ----------
+
+    private sealed class ConfirmDto
+    {
+        public bool Success { get; set; }
+        public bool Released { get; set; }
+        public bool DownloadLocked { get; set; }
+        public string? DownloadUrl { get; set; }
+        public VerificationReport? Verification { get; set; }
+        public string? Message { get; set; }
+    }
+
+    private static Task<HttpResponseMessage> ConfirmAsync(HttpClient client, string jobId, object body) =>
+        client.PostAsJsonAsync($"/api/verification/{jobId}/confirm-fixed", body);
+
+    private static async Task SeedApprovalAsync(SheetBuilderWebApplicationFactory app, string scope)
+    {
+        using var s = app.Services.CreateScope();
+        var db = s.ServiceProvider.GetRequiredService<ConsoleApp1_vdp_sheetbuilder.Data.SheetBuilderDbContext>();
+        db.FixedBarcodeConfirmation.Add(new FixedBarcodeConfirmationEntity
+        {
+            Scope = scope, Symbology = "CODE_128", Value = FixedValue, ConfirmedBy = "Mike",
+            Reason = "fixed artwork on every label", JobId = "earlier", ConfirmedAt = new DateTime(2026, 11, 24, 9, 0, 0),
+        });
+        await db.SaveChangesAsync();
+    }
+
+    private static async Task<IReadOnlyList<FixedBarcodeApproval>> ApprovalsAsync(SheetBuilderWebApplicationFactory app, string scope)
+    {
+        using var s = app.Services.CreateScope();
+        return await s.ServiceProvider.GetRequiredService<IJobVerificationStore>().GetApprovalsAsync(scope);
+    }
+
+    /// <summary>The real store, except that approvals cannot be read.</summary>
+    private sealed class ApprovalsDownStore : IJobVerificationStore
+    {
+        private readonly IJobVerificationStore _inner;
+        public ApprovalsDownStore(ConsoleApp1_vdp_sheetbuilder.Data.SheetBuilderDbContext db) => _inner = new JobVerificationStore(db);
+        public Task SaveAsync(string jobId, string? csvPath, string outputFileName, VerificationReport report) =>
+            _inner.SaveAsync(jobId, csvPath, outputFileName, report);
+        public Task<JobVerificationEntity?> GetByJobAsync(string jobId) => _inner.GetByJobAsync(jobId);
+        public Task<JobVerificationEntity?> GetByOutputFileAsync(string outputFileName) => _inner.GetByOutputFileAsync(outputFileName);
+        public Task<bool> OverrideAsync(string jobId, string reason) => _inner.OverrideAsync(jobId, reason);
+        public Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope) =>
+            throw new InvalidOperationException("approvals table is locked");
+        public Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason) =>
+            _inner.ConfirmFixedBarcodesAsync(jobId, scope, name, reason);
+    }
+
+    [Fact]
+    public async Task ProcessWithProgress_LegacyQuickMode_RunsRolls()
+    {
+        var csv = WriteCsv();
+        await using var app = App();
+        using var client = app.CreateClient();
+
+        var start = await StartAsync(client, Form(MatchingPdf(), "J1_vdp1.pdf", csv, "Quick"));
+        var end = await WaitForEndAsync(client, start.JobId!);
+
+        Assert.Equal("Completed", end.Stage);
+        Assert.Equal(VerificationMode.Rolls, end.Result!.Verification!.Mode);
+        Assert.Equal("Rolls", (await Stored(app, start.JobId!))!.Mode);
+    }
+
+    [Fact]
+    public async Task DefaultModeFullInConfig_RunsRolls()
+    {
+        var csv = WriteCsv();
+        await using var app = new SheetBuilderWebApplicationFactory(new Dictionary<string, string?>
+        {
+            ["Verification:CermRoot"] = _cermRoot,
+            ["Verification:DefaultMode"] = "Full",
+        });
+        using var client = app.CreateClient();
+
+        var start = await StartAsync(client, Form(MatchingPdf(), "J1_vdp1.pdf", csv));
+        var end = await WaitForEndAsync(client, start.JobId!);
+
+        Assert.Equal("Completed", end.Stage);
+        Assert.Equal(VerificationMode.Rolls, end.Result!.Verification!.Mode);
+    }
+
+    [Fact]
+    public async Task FixedBarcode_ApprovedInScope_JobPasses()
+    {
+        var csv = WriteCsv();
+        await using var app = App();
+        using var client = app.CreateClient();
+        await SeedApprovalAsync(app, "klant/FORMAAT");
+
+        var start = await StartAsync(client, Form(FixedPdf(), "J1_vdp1.pdf", csv));
+        var end = await WaitForEndAsync(client, start.JobId!);
+
+        Assert.Equal("Completed", end.Stage);
+        var report = end.Result!.Verification!;
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Contains($"fixed barcode CODE_128 '{FixedValue}' confirmed by Mike on 2026-11-24", report.Notes);
+        Assert.Equal("Mike", Assert.Single(report.FixedBarcodes).ConfirmedBy);
+    }
+
+    [Fact]
+    public async Task FixedBarcode_Unapproved_Blocks()
+    {
+        var csv = WriteCsv();
+        await using var app = App();
+        using var client = app.CreateClient();
+        await SeedApprovalAsync(app, "Klant/AnderFormaat");
+
+        var start = await StartAsync(client, Form(FixedPdf(), "J1_vdp1.pdf", csv));
+        var end = await WaitForEndAsync(client, start.JobId!);
+
+        Assert.Equal("VerificationFailed", end.Stage);
+        var finding = Assert.Single(end.Result!.Verification!.FixedBarcodes);
+        Assert.Null(finding.ConfirmedBy);
+        Assert.Equal(VerificationOutcome.Passed, end.Result.Verification.OutcomeIfFixedConfirmed);
+    }
+
+    [Fact]
+    public async Task ApprovalsUnreadable_FixedBarcodeBlocks()
+    {
+        var csv = WriteCsv();
+        await using var app = App(s => s.AddScoped<IJobVerificationStore, ApprovalsDownStore>());
+        using var client = app.CreateClient();
+        await SeedApprovalAsync(app, "Klant/Formaat");
+
+        var start = await StartAsync(client, Form(FixedPdf(), "J1_vdp1.pdf", csv));
+        var end = await WaitForEndAsync(client, start.JobId!);
+
+        Assert.Equal("VerificationFailed", end.Stage);
+        Assert.True(end.Result!.DownloadLocked);
+        Assert.Null(Assert.Single(end.Result.Verification!.FixedBarcodes).ConfirmedBy);
+        using var download = await client.GetAsync($"/api/pdf/jobs/{start.JobId}/download");
+        Assert.Equal((HttpStatusCode)423, download.StatusCode);
+    }
+
+    [Fact]
+    public async Task ConfirmFixed_SecondJobSameScope_PassesWithoutAsking()
+    {
+        var csvA = WriteCsv();
+        var csvB = WriteCsv("J2_vdp1.csv", "Klant/Formaat/J2/csv");
+        await using var app = App();
+        using var client = app.CreateClient();
+
+        var a = await WaitForEndAsync(client, (await StartAsync(client, Form(FixedPdf(), "J1_vdp1.pdf", csvA))).JobId!);
+        Assert.Equal("VerificationFailed", a.Stage);
+
+        using (var confirm = await ConfirmAsync(client, a.JobId!, new { name = "Mike", reason = "fixed artwork on every label" }))
+        {
+            Assert.Equal(HttpStatusCode.OK, confirm.StatusCode);
+            Assert.True((await confirm.Content.ReadFromJsonAsync<ConfirmDto>(Json))!.Released);
+        }
+
+        var b = await WaitForEndAsync(client, (await StartAsync(client, Form(FixedPdf("J2_vdp1.pdf"), "J2_vdp1.pdf", csvB))).JobId!);
+        Assert.Equal("Completed", b.Stage);
+        Assert.Equal(VerificationOutcome.Passed, b.Result!.Verification!.Outcome);
+        Assert.Equal("Mike", Assert.Single(b.Result.Verification.FixedBarcodes).ConfirmedBy);
+    }
+
+    [Fact]
+    public async Task ConfirmFixed_ScopeInBody_IsIgnored()
+    {
+        var csvA = WriteCsv();
+        var csvOther = WriteCsv("J3_vdp1.csv", "Ander/Formaat/J3/csv");
+        await using var app = App();
+        using var client = app.CreateClient();
+
+        var a = await WaitForEndAsync(client, (await StartAsync(client, Form(FixedPdf(), "J1_vdp1.pdf", csvA))).JobId!);
+        Assert.Equal("VerificationFailed", a.Stage);
+
+        using (var confirm = await ConfirmAsync(client, a.JobId!,
+                   new { name = "Mike", reason = "fixed artwork on every label", scope = "Ander/Formaat" }))
+            Assert.Equal(HttpStatusCode.OK, confirm.StatusCode);
+
+        Assert.Single(await ApprovalsAsync(app, "Klant/Formaat"));
+        Assert.Empty(await ApprovalsAsync(app, "Ander/Formaat"));
+
+        var other = await WaitForEndAsync(client,
+            (await StartAsync(client, Form(FixedPdf("J3_vdp1.pdf"), "J3_vdp1.pdf", csvOther))).JobId!);
+        Assert.Equal("VerificationFailed", other.Stage);
+        Assert.Null(Assert.Single(other.Result!.Verification!.FixedBarcodes).ConfirmedBy);
     }
 }

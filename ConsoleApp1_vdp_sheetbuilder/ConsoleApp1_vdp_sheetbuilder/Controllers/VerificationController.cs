@@ -6,14 +6,15 @@ using Microsoft.Extensions.Options;
 namespace ConsoleApp1_vdp_sheetbuilder.Controllers
 {
     /// <summary>
-    /// CSV lookup before upload (automatic locate, confined Cerm browser) and the operator override that
-    /// unlocks the download of a blocked job. Every Cerm access here is time-bounded.
+    /// CSV lookup before upload (automatic locate, confined Cerm browser), the operator override that unlocks the
+    /// download of a blocked job, and the confirmation of fixed barcodes. Every Cerm access here is time-bounded.
     /// </summary>
     [ApiController]
     [Route("api/verification")]
     public class VerificationController : ControllerBase
     {
         public const string ShortReasonMessage = "Reason must be at least 10 characters";
+        public const string ShortNameMessage = "Name must be at least 2 characters";
 
         private readonly IJobVerificationStore _store;
         private readonly CermJobIndex _index;
@@ -33,6 +34,13 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
 
         public sealed class OverrideRequest
         {
+            public string? Reason { get; set; }
+        }
+
+        /// <summary>Body of confirm-fixed. There is deliberately no scope: it is derived from the job's own record.</summary>
+        public sealed class ConfirmFixedRequest
+        {
+            public string? Name { get; set; }
             public string? Reason { get; set; }
         }
 
@@ -137,6 +145,74 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 success = true,
                 downloadLocked = false,
                 downloadUrl = PdfProcessingResponse.JobDownloadUrl(jobId)
+            });
+        }
+
+        /// <summary>
+        /// Confirms a blocked job's unconfirmed fixed barcodes as fixed artwork for the job's customer/format (so later
+        /// jobs there pass without asking). Name (trimmed, at least 2 characters) and reason (at least 10) are stored.
+        /// Releases the download when the fixed barcodes were the only blocking reason; otherwise the job stays locked
+        /// and still needs an override. The scope always comes from the job's stored record, never from the request:
+        /// one customer's confirmation must not release another customer's jobs.
+        /// </summary>
+        [HttpPost("{jobId}/confirm-fixed")]
+        public async Task<ActionResult> ConfirmFixed(string jobId, [FromBody] ConfirmFixedRequest? request)
+        {
+            var name = (request?.Name ?? string.Empty).Trim();
+            var reason = (request?.Reason ?? string.Empty).Trim();
+            if (name.Length < JobVerificationStore.MinConfirmNameLength)
+            {
+                return BadRequest(new { message = ShortNameMessage });
+            }
+            if (reason.Length < JobVerificationStore.MinOverrideReasonLength)
+            {
+                return BadRequest(new { message = ShortReasonMessage });
+            }
+
+            ConfirmFixedResult result;
+            string scope;
+            try
+            {
+                var record = await _store.GetByJobAsync(jobId);
+                if (record == null)
+                {
+                    return NotFound(new { message = "No verification result for this job." });
+                }
+                scope = CermScope.For(_options.CermRoot, record.CsvPath, jobId);
+                result = await _store.ConfirmFixedBarcodesAsync(jobId, scope, name, reason);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Fixed-barcode confirmation for job {JobId} could not be stored", jobId);
+                return StatusCode(StatusCodes.Status503ServiceUnavailable,
+                    new { message = "Verification records cannot be updated right now; try again later." });
+            }
+
+            switch (result.Status)
+            {
+                case ConfirmFixedStatus.NotFound:
+                    return NotFound(new { message = "No verification result for this job." });
+                case ConfirmFixedStatus.NotBlocked:
+                    return Conflict(new { message = "This job is not blocked." });
+                case ConfirmFixedStatus.AlreadyOverridden:
+                    return Conflict(new { message = "This job has already been overridden." });
+                case ConfirmFixedStatus.NothingToConfirm:
+                    return Conflict(new { message = "This job has no unconfirmed fixed barcode." });
+                case ConfirmFixedStatus.Invalid:
+                    // Name and reason were checked above and the scope is never blank; kept for completeness.
+                    return BadRequest(new { message = "The confirmation is not valid." });
+            }
+
+            var released = result.Status == ConfirmFixedStatus.Released;
+            _logger.LogWarning("⚠️ Fixed barcodes of job {JobId} confirmed for {Scope} by {Name} ({Released}): {Reason}",
+                jobId, scope, name, released ? "released" : "still blocked", reason);
+            return Ok(new
+            {
+                success = true,
+                released,
+                downloadLocked = !released,
+                downloadUrl = released ? PdfProcessingResponse.JobDownloadUrl(jobId) : null,
+                verification = result.Report
             });
         }
     }

@@ -416,6 +416,210 @@ public sealed class VerificationEndpointTests : IDisposable
         Assert.Equal(HttpStatusCode.ServiceUnavailable, r.StatusCode);
     }
 
+    // ---------- confirm fixed barcodes ----------
+
+    private const string ReleasedHeadline = "Passed: 2 rows checked, all barcodes and printed numbers match the CSV";
+    private const string FixedReason = "fixed artwork on every label";
+
+    private sealed class ConfirmDto
+    {
+        public bool Success { get; set; }
+        public bool Released { get; set; }
+        public bool DownloadLocked { get; set; }
+        public string? DownloadUrl { get; set; }
+        public VerificationReport? Verification { get; set; }
+        public string? Message { get; set; }
+    }
+
+    private static Task<HttpResponseMessage> ConfirmAsync(HttpClient client, string jobId, string? name, string? reason) =>
+        client.PostAsJsonAsync($"/api/verification/{jobId}/confirm-fixed", new { name, reason });
+
+    private string KlantCsv => Path.Combine(_cermRoot, "Klant", "Formaat", "916202_612503", "csv", "916202_612503 VDP_1.csv");
+
+    /// <summary>A blocked job (real output on disk) whose stored report blocks on an unconfirmed fixed barcode;
+    /// with <paramref name="otherBlocking"/> something else blocks too.</summary>
+    private async Task<string> FixedBlockedJobAsync(SheetBuilderWebApplicationFactory app, HttpClient client, bool otherBlocking = false)
+    {
+        var end = await RunJobAsync(client, Form(blocked: true));
+        Assert.Equal("VerificationFailed", end.Stage);
+        var report = new VerificationReport(VerificationOutcome.Blocked,
+            "extra barcode found in lane 1: CODE_128 'ORD5001', same on every label — is this fixed artwork?",
+            VerificationMode.Rolls, 2, 2, 2, Array.Empty<LaneFinding>(), Array.Empty<RowProblem>())
+        {
+            FixedBarcodes = new[]
+            {
+                new FixedBarcodeFinding("CODE_128", "ORD5001", new[] { 1 }, 2, null, null,
+                    "extra barcode found in lane 1: CODE_128 'ORD5001', same on every label — is this fixed artwork?")
+            },
+            StaticBarcodes = new[] { "ORD5001" },
+            OutcomeIfFixedConfirmed = otherBlocking ? null : VerificationOutcome.Passed,
+            HeadlineIfFixedConfirmed = otherBlocking ? null : ReleasedHeadline,
+        };
+        using var scope = app.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<IJobVerificationStore>();
+        var record = (await store.GetByJobAsync(end.JobId!))!;
+        await store.SaveAsync(end.JobId!, KlantCsv, record.OutputFileName, report);
+        return end.JobId!;
+    }
+
+    [Fact]
+    public async Task ConfirmFixed_ReleasesJob_ThenDownload200()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+        var jobId = await FixedBlockedJobAsync(app, client);
+
+        using var response = await ConfirmAsync(client, jobId, "  Mike  ", FixedReason);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = (await response.Content.ReadFromJsonAsync<ConfirmDto>(Json))!;
+        Assert.True(body.Success);
+        Assert.True(body.Released);
+        Assert.False(body.DownloadLocked);
+        Assert.Equal(JobDownload(jobId), body.DownloadUrl);
+        Assert.Equal(VerificationOutcome.Passed, body.Verification!.Outcome);
+        Assert.Equal(ReleasedHeadline, body.Verification.Headline);
+        Assert.Equal("Mike", Assert.Single(body.Verification.FixedBarcodes).ConfirmedBy);
+
+        using (var download = await client.GetAsync(body.DownloadUrl))
+        {
+            Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+            Assert.Equal("application/pdf", download.Content.Headers.ContentType?.MediaType);
+        }
+
+        var status = await StatusAsync(client, jobId);
+        Assert.False(status.Result!.DownloadLocked);
+        Assert.Equal(JobDownload(jobId), status.Result.DownloadUrl);
+
+        // the confirmation lands in the job's customer/format scope
+        using var scope = app.Services.CreateScope();
+        var approval = Assert.Single(await scope.ServiceProvider.GetRequiredService<IJobVerificationStore>()
+            .GetApprovalsAsync("Klant/Formaat"));
+        Assert.Equal("Mike", approval.ConfirmedBy);
+    }
+
+    [Fact]
+    public async Task ConfirmFixed_OtherReasonsRemain_Still423()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+        var jobId = await FixedBlockedJobAsync(app, client, otherBlocking: true);
+
+        using (var response = await ConfirmAsync(client, jobId, "Mike", FixedReason))
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var body = (await response.Content.ReadFromJsonAsync<ConfirmDto>(Json))!;
+            Assert.True(body.Success);
+            Assert.False(body.Released);
+            Assert.True(body.DownloadLocked);
+            Assert.Null(body.DownloadUrl);
+            Assert.Equal(VerificationOutcome.Blocked, body.Verification!.Outcome);
+            Assert.Equal("Mike", Assert.Single(body.Verification.FixedBarcodes).ConfirmedBy);
+        }
+
+        using (var download = await client.GetAsync(JobDownload(jobId)))
+            Assert.Equal((HttpStatusCode)423, download.StatusCode);
+        Assert.True((await StatusAsync(client, jobId)).Result!.DownloadLocked);
+
+        using (var ok = await OverrideAsync(client, jobId, "Checked by hand - Mike"))
+            Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        using (var download = await client.GetAsync(JobDownload(jobId)))
+            Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+    }
+
+    [Fact]
+    public async Task ConfirmFixed_ShortName_400_ShortReason_400()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+        var jobId = await FixedBlockedJobAsync(app, client);
+
+        foreach (var name in new string?[] { null, "", "  M  " })
+        {
+            using var r = await ConfirmAsync(client, jobId, name, FixedReason);
+            Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
+            Assert.Equal("Name must be at least 2 characters", (await r.Content.ReadFromJsonAsync<ConfirmDto>(Json))!.Message);
+        }
+        foreach (var reason in new string?[] { null, "  123456789  " })
+        {
+            using var r = await ConfirmAsync(client, jobId, "Mike", reason);
+            Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
+            Assert.Equal("Reason must be at least 10 characters", (await r.Content.ReadFromJsonAsync<ConfirmDto>(Json))!.Message);
+        }
+
+        using (var download = await client.GetAsync(JobDownload(jobId)))
+            Assert.Equal((HttpStatusCode)423, download.StatusCode);
+        using var scope = app.Services.CreateScope();
+        Assert.Empty(await scope.ServiceProvider.GetRequiredService<IJobVerificationStore>().GetApprovalsAsync("Klant/Formaat"));
+    }
+
+    [Fact]
+    public async Task ConfirmFixed_StoreUnavailable_503()
+    {
+        await using var app = App(s => s.AddScoped<IJobVerificationStore, UnreadableStore>());
+        using var client = app.CreateClient();
+
+        using var r = await ConfirmAsync(client, "anyjob", "Mike", FixedReason);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, r.StatusCode);
+    }
+
+    [Fact]
+    public async Task ConfirmFixed_UnknownJob404_NotBlockedOverriddenNothingToConfirm409()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+
+        using (var r = await ConfirmAsync(client, "nope", "Mike", FixedReason))
+            Assert.Equal(HttpStatusCode.NotFound, r.StatusCode);
+
+        async Task Conflict(string jobId, string message)
+        {
+            using var r = await ConfirmAsync(client, jobId, "Mike", FixedReason);
+            Assert.Equal(HttpStatusCode.Conflict, r.StatusCode);
+            Assert.Equal(message, (await r.Content.ReadFromJsonAsync<ConfirmDto>(Json))!.Message);
+        }
+
+        var open = await RunJobAsync(client, Form(blocked: false));
+        await Conflict(open.JobId!, "This job is not blocked.");
+
+        var plain = await RunJobAsync(client, Form(blocked: true)); // blocked by an unreadable CSV only
+        await Conflict(plain.JobId!, "This job has no unconfirmed fixed barcode.");
+
+        var overridden = await FixedBlockedJobAsync(app, client);
+        using (await OverrideAsync(client, overridden, "Checked by hand - Mike")) { }
+        await Conflict(overridden, "This job has already been overridden.");
+    }
+
+    [Fact]
+    public async Task OldQuickRow_OverrideAndDownloadStillWork()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+        var end = await RunJobAsync(client, Form(blocked: true));
+
+        using (var scope = app.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ConsoleApp1_vdp_sheetbuilder.Data.SheetBuilderDbContext>();
+            var row = db.JobVerification.Single(v => v.JobId == end.JobId);
+            row.Mode = "Quick";
+            row.ReportJson = "{\"outcome\":\"Blocked\",\"headline\":\"Wrong barcodes in lane 2\",\"mode\":\"Quick\"," +
+                             "\"csvRows\":2,\"pdfPages\":2,\"rowsChecked\":2,\"lanes\":[],\"examples\":[]}";
+            await db.SaveChangesAsync();
+        }
+
+        using (var locked = await client.GetAsync(JobDownload(end.JobId!)))
+        {
+            Assert.Equal((HttpStatusCode)423, locked.StatusCode);
+            Assert.Equal("Wrong barcodes in lane 2", (await locked.Content.ReadFromJsonAsync<LockedDto>(Json))!.Headline);
+        }
+        using (var r = await ConfirmAsync(client, end.JobId!, "Mike", FixedReason))
+            Assert.Equal(HttpStatusCode.Conflict, r.StatusCode);
+        using (var ok = await OverrideAsync(client, end.JobId!, "Checked by hand - Mike"))
+            Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        using (var download = await client.GetAsync(JobDownload(end.JobId!)))
+            Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+        Assert.Equal("Quick", (await Stored(app, end.JobId!))!.Mode);
+    }
+
     // ---------- lookup ----------
 
     [Fact]

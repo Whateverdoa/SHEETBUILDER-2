@@ -37,6 +37,9 @@ public sealed class SheetBuilderWebApplicationFactory : WebApplicationFactory<Pr
     {
         builder.UseEnvironment("IntegrationTest");
         builder.UseSetting(WebHostDefaults.WebRootKey, _webRoot);
+        // Program.cs reads Database:Path while building, before ConfigureAppConfiguration overrides apply; a host
+        // setting is visible then. Without it every test app shared the project's Data/sheetbuilder.db.
+        builder.UseSetting("Database:Path", _dbPath);
         builder.ConfigureAppConfiguration((_, config) =>
         {
             var overrides = new Dictionary<string, string?>

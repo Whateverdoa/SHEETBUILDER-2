@@ -84,12 +84,16 @@ public class JobVerificationStore : IJobVerificationStore
         return changed == 1;
     }
 
-    public async Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope) =>
-        await _db.FixedBarcodeConfirmation.AsNoTracking()
+    /// <summary>The approvals of a scope, which is used exactly as given (not trimmed); a blank scope has none.</summary>
+    public async Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope)
+    {
+        if (string.IsNullOrWhiteSpace(scope)) return Array.Empty<FixedBarcodeApproval>();
+        return await _db.FixedBarcodeConfirmation.AsNoTracking()
             .Where(c => c.Scope == scope) // column is COLLATE NOCASE: case-insensitive
             .OrderBy(c => c.ConfirmedAt).ThenBy(c => c.Id)
             .Select(c => new FixedBarcodeApproval(c.Symbology, c.Value, c.ConfirmedBy, c.ConfirmedAt))
             .ToListAsync();
+    }
 
     /// <summary>
     /// Confirms every unconfirmed fixed barcode of a blocked, not overridden job as fixed artwork for the scope, in
@@ -97,14 +101,15 @@ public class JobVerificationStore : IJobVerificationStore
     /// report's findings marked confirmed with notes added, and, when the fixed barcodes were the only blocking
     /// reason, the job released to <see cref="VerificationReport.OutcomeIfFixedConfirmed"/>. The record is updated
     /// only if it is still exactly the one read (Blocked, not overridden, same report); otherwise everything rolls
-    /// back and the result is NotBlocked.
+    /// back and the result is NotBlocked. The store trusts <paramref name="scope"/>: callers must derive it from the
+    /// job's own record (<see cref="CermScope.For"/>), never from a request.
     /// </summary>
     public async Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason)
     {
         name = (name ?? string.Empty).Trim();
         reason = (reason ?? string.Empty).Trim();
-        scope = (scope ?? string.Empty).Trim();
-        if (name.Length < MinConfirmNameLength || reason.Length < MinOverrideReasonLength || scope.Length == 0)
+        // The scope is stored exactly as given (as GetApprovalsAsync reads it); only a blank one is refused.
+        if (name.Length < MinConfirmNameLength || reason.Length < MinOverrideReasonLength || string.IsNullOrWhiteSpace(scope))
             return new ConfirmFixedResult(ConfirmFixedStatus.Invalid, null);
 
         await using var tx = await _db.Database.BeginTransactionAsync();
