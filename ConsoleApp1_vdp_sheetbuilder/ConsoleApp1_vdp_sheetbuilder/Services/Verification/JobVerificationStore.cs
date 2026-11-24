@@ -151,16 +151,19 @@ VALUES ({scope}, {f.Symbology}, {f.Value}, {name}, {reason}, {jobId}, {e.CsvPath
         }).ToList();
 
         // Released only when the fixed barcodes were the only blocking reason. The note stays in Notes; the
-        // headline is exactly the one the job would have had with the approvals already in place.
+        // headline is exactly the one the job would have had with the approvals already in place: when it stays
+        // blocked, its other reasons without the "is this fixed artwork?" question (reports stored before
+        // HeadlineWithoutFixed existed keep their headline).
         var release = report.OutcomeIfFixedConfirmed is not null && report.HeadlineIfFixedConfirmed is not null;
         var updated = report with
         {
             Outcome = release ? report.OutcomeIfFixedConfirmed!.Value : report.Outcome,
-            Headline = release ? report.HeadlineIfFixedConfirmed! : report.Headline,
+            Headline = release ? report.HeadlineIfFixedConfirmed! : report.HeadlineWithoutFixed ?? report.Headline,
             FixedBarcodes = findings,
             Notes = notes,
             OutcomeIfFixedConfirmed = null,
             HeadlineIfFixedConfirmed = null,
+            HeadlineWithoutFixed = null,
         };
         var updatedJson = JsonSerializer.Serialize(updated, Json);
         var updatedOutcome = updated.Outcome.ToString();

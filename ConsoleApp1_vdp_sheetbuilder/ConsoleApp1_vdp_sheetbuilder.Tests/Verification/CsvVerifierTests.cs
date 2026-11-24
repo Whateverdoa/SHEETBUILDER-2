@@ -784,6 +784,7 @@ public class CsvVerifierTests
         Assert.Null(finding.ConfirmedAt);
         Assert.Equal(VerificationOutcome.Passed, report.OutcomeIfFixedConfirmed);
         Assert.Equal("Passed: 20 rows checked, all barcodes and printed numbers match the CSV", report.HeadlineIfFixedConfirmed);
+        Assert.Null(report.HeadlineWithoutFixed);
         Assert.Equal(new[] { Fixed }, report.StaticBarcodes);
         Assert.Empty(report.Notes);
         // Neither wrong nor a misread: the fixed barcode is reported once, as a fixed barcode.
@@ -922,6 +923,7 @@ public class CsvVerifierTests
             + report.FixedBarcodes[0].Message, report.Headline);
         Assert.Null(report.OutcomeIfFixedConfirmed);
         Assert.Null(report.HeadlineIfFixedConfirmed);
+        Assert.Equal("Blocked: lane 2: 20/20 barcodes contain Kolom_1, expected Kolom_2", report.HeadlineWithoutFixed);
     }
 
     [Fact]
@@ -940,6 +942,7 @@ public class CsvVerifierTests
         Assert.Equal($"Blocked: {report.RollProblems[0]}; {report.FixedBarcodes[0].Message}", report.Headline);
         Assert.Null(report.OutcomeIfFixedConfirmed);
         Assert.Null(report.HeadlineIfFixedConfirmed);
+        Assert.Equal($"Blocked: {report.RollProblems[0]}", report.HeadlineWithoutFixed);
     }
 
     [Fact]

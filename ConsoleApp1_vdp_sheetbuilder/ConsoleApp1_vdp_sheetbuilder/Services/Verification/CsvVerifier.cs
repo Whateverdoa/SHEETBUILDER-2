@@ -571,6 +571,7 @@ public static class CsvVerifier
                 Notes = fixedBarcodes.Where(f => f.ConfirmedBy is not null).Select(f => f.Message).ToList(),
                 OutcomeIfFixedConfirmed = release ? withoutFixed.Outcome : null,
                 HeadlineIfFixedConfirmed = release ? withoutFixed.Headline : null,
+                HeadlineWithoutFixed = unconfirmed.Count > 0 && !release ? withoutFixed.Headline : null,
                 IgnoredMisreads = misreads
             };
         }

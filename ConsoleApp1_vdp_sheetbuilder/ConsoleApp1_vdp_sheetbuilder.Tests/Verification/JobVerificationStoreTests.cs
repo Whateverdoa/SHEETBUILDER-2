@@ -345,6 +345,28 @@ public class JobVerificationStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task Confirm_StillBlocked_HeadlineDropsTheFixedQuestion()
+    {
+        using var scope = await InitScope();
+        var store = scope.ServiceProvider.GetRequiredService<IJobVerificationStore>();
+        const string others = "Blocked: lane 2: 20/20 barcodes contain Kolom_1, expected Kolom_2";
+        await store.SaveAsync("j1", null, "out.pdf", FixedReport(otherBlocking: true) with
+        {
+            Headline = $"{others}; {FixedMessage}",
+            HeadlineWithoutFixed = others,
+        });
+
+        var result = await store.ConfirmFixedBarcodesAsync("j1", Scope, "Mike", "fixed artwork on every label");
+
+        Assert.Equal(ConfirmFixedStatus.ConfirmedStillBlocked, result.Status);
+        var report = Stored((await store.GetByJobAsync("j1"))!);
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal(others, report.Headline);
+        Assert.Null(report.HeadlineWithoutFixed);
+        Assert.Equal(others, result.Report!.Headline);
+    }
+
+    [Fact]
     public async Task Confirm_ShortNameOrReason_Invalid_NothingStored()
     {
         using var scope = await InitScope();

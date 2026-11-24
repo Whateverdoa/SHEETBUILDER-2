@@ -58,6 +58,13 @@ public record VerificationReport(
     public string? HeadlineIfFixedConfirmed { get; init; }
 
     /// <summary>
+    /// The headline once every unconfirmed fixed barcode is confirmed while other reasons still block the job: the
+    /// blocking reasons without the "is this fixed artwork?" messages. Set only when unconfirmed fixed barcodes come
+    /// with other blocking reasons (otherwise <see cref="HeadlineIfFixedConfirmed"/> applies); null otherwise.
+    /// </summary>
+    public string? HeadlineWithoutFixed { get; init; }
+
+    /// <summary>
     /// Decodes ignored as misreads: in a symbology none of this job's CSV-matching barcodes use, with a value that
     /// is no CSV column of its row (ZXing finds EAN-8 in printed text and QR modules).
     /// </summary>
