@@ -367,6 +367,13 @@ public sealed class VerificationEndpointTests : IDisposable
         Assert.False(status.Result!.DownloadLocked);
         Assert.Equal(JobDownload(end.JobId!), status.Result.DownloadUrl);
         Assert.Equal(VerificationOutcome.Blocked, status.Result.Verification!.Outcome);
+        Assert.Equal("Completed", status.Stage);
+
+        using var again = await client.PostAsync("/api/pdf/process-with-progress", Form(blocked: true));
+        var dto = (await again.Content.ReadFromJsonAsync<StatusDto>(Json))!;
+        Assert.True(dto.DuplicateOf);
+        Assert.Equal("Completed", dto.Stage);
+        Assert.False(dto.Result!.DownloadLocked);
     }
 
     [Fact]
@@ -524,6 +531,82 @@ public sealed class VerificationEndpointTests : IDisposable
             Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
         using (var download = await client.GetAsync(JobDownload(jobId)))
             Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+    }
+
+    private async Task<StatusDto> DuplicateAsync(HttpClient client)
+    {
+        using var again = await client.PostAsync("/api/pdf/process-with-progress", Form(blocked: true));
+        var dto = (await again.Content.ReadFromJsonAsync<StatusDto>(Json))!;
+        Assert.True(dto.DuplicateOf);
+        return dto;
+    }
+
+    [Fact]
+    public async Task StatusAndDuplicate_AfterConfirmRelease_ReturnStoredReport_Completed()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+        var jobId = await FixedBlockedJobAsync(app, client);
+        using (var r = await ConfirmAsync(client, jobId, "Mike", FixedReason))
+            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+
+        foreach (var dto in new[] { await StatusAsync(client, jobId), await DuplicateAsync(client) })
+        {
+            Assert.Equal("Completed", dto.Stage);
+            Assert.False(dto.Result!.DownloadLocked);
+            Assert.Equal(JobDownload(jobId), dto.Result.DownloadUrl);
+            Assert.Equal(VerificationOutcome.Passed, dto.Result.Verification!.Outcome);
+            Assert.Equal(ReleasedHeadline, dto.Result.Verification.Headline);
+            Assert.Equal("Mike", Assert.Single(dto.Result.Verification.FixedBarcodes).ConfirmedBy);
+        }
+    }
+
+    [Fact]
+    public async Task StatusAndDuplicate_ConfirmedStillBlocked_ReturnStoredReport_Locked()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+        var jobId = await FixedBlockedJobAsync(app, client, otherBlocking: true);
+        using (var r = await ConfirmAsync(client, jobId, "Mike", FixedReason))
+            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+
+        foreach (var dto in new[] { await StatusAsync(client, jobId), await DuplicateAsync(client) })
+        {
+            Assert.Equal("VerificationFailed", dto.Stage);
+            Assert.True(dto.Result!.DownloadLocked);
+            Assert.Null(dto.Result.DownloadUrl);
+            Assert.Equal(VerificationOutcome.Blocked, dto.Result.Verification!.Outcome);
+            // the confirmed finding, so the panel does not offer the confirmation again
+            Assert.Equal("Mike", Assert.Single(dto.Result.Verification.FixedBarcodes).ConfirmedBy);
+        }
+    }
+
+    [Fact]
+    public async Task StatusAndDuplicate_StoreUnreadable_StayLockedWithCachedReport()
+    {
+        var store = new StoreSwitch();
+        await using var app = App(s =>
+        {
+            s.AddSingleton(store);
+            s.AddScoped<JobVerificationStore>();
+            s.AddScoped<IJobVerificationStore>(sp => new SwitchableStore(sp.GetRequiredService<JobVerificationStore>(), store));
+        });
+        using var client = app.CreateClient();
+        var jobId = await FixedBlockedJobAsync(app, client);
+        using (var r = await ConfirmAsync(client, jobId, "Mike", FixedReason))
+            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+
+        store.Broken = true;
+        foreach (var dto in new[] { await StatusAsync(client, jobId), await DuplicateAsync(client) })
+        {
+            Assert.Equal("VerificationFailed", dto.Stage);
+            Assert.True(dto.Result!.DownloadLocked);
+            Assert.Null(dto.Result.DownloadUrl);
+            Assert.Equal(VerificationOutcome.Blocked, dto.Result.Verification!.Outcome);
+            Assert.Empty(dto.Result.Verification.FixedBarcodes); // the cached report: the unreadable CSV
+        }
+        using (var download = await client.GetAsync(JobDownload(jobId)))
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, download.StatusCode);
     }
 
     [Fact]
@@ -731,6 +814,30 @@ public sealed class VerificationEndpointTests : IDisposable
             Release.Wait(TimeSpan.FromSeconds(30));
             throw new InvalidOperationException("inspector unavailable");
         }
+    }
+
+    private sealed class StoreSwitch
+    {
+        public volatile bool Broken;
+    }
+
+    /// <summary>The real store until <see cref="StoreSwitch.Broken"/> is set; then every call throws.</summary>
+    private sealed class SwitchableStore : IJobVerificationStore
+    {
+        private readonly IJobVerificationStore _inner;
+        private readonly StoreSwitch _switch;
+        public SwitchableStore(IJobVerificationStore inner, StoreSwitch @switch) => (_inner, _switch) = (inner, @switch);
+        private T Use<T>(Func<IJobVerificationStore, T> call) =>
+            _switch.Broken ? throw new InvalidOperationException("database is down") : call(_inner);
+        public Task SaveAsync(string jobId, string? csvPath, string outputFileName, VerificationReport report) =>
+            Use(s => s.SaveAsync(jobId, csvPath, outputFileName, report));
+        public Task<JobVerificationEntity?> GetByJobAsync(string jobId) => Use(s => s.GetByJobAsync(jobId));
+        public Task<JobVerificationEntity?> GetByOutputFileAsync(string outputFileName) =>
+            Use(s => s.GetByOutputFileAsync(outputFileName));
+        public Task<bool> OverrideAsync(string jobId, string reason) => Use(s => s.OverrideAsync(jobId, reason));
+        public Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope) => Use(s => s.GetApprovalsAsync(scope));
+        public Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason) =>
+            Use(s => s.ConfirmFixedBarcodesAsync(jobId, scope, name, reason));
     }
 
     /// <summary>Saves (fails silently for non-blocked jobs) but can never be read.</summary>

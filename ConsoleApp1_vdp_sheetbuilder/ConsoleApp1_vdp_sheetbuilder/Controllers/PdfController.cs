@@ -205,11 +205,12 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     var stage = ProcessingStage.Completed;
                     if (IsBlockedResult(cached))
                     {
-                        // Never hand back a blocked result as complete; the lock follows the stored record
-                        // (an override made since then unlocks it, and is never overwritten here).
+                        // Never hand back a blocked result as complete; the lock and the report follow the stored
+                        // record (an override or confirmation made since then, which is never overwritten here).
                         // A copy is returned so the cached result itself is never changed.
-                        stage = ProcessingStage.VerificationFailed;
-                        cached = cached.WithLock(await IsStillLockedAsync(registration.JobId));
+                        bool locked;
+                        (cached, locked) = await FromStoreAsync(registration.JobId, cached);
+                        stage = locked ? ProcessingStage.VerificationFailed : ProcessingStage.Completed;
                     }
 
                     return Ok(new
@@ -348,21 +349,37 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
             result.DownloadLocked || result.Verification?.Outcome == VerificationOutcome.Blocked;
 
         /// <summary>
-        /// For a job whose result was blocked: true unless the stored record is no longer locked (an override, or a
-        /// fixed-barcode confirmation that released it). No record or an unreadable store keeps it locked (fail closed).
+        /// For a job whose result was blocked: a copy of the cached result whose lock follows the stored record.
+        /// Locked unless the record is no longer locked (an override, or a fixed-barcode confirmation that released
+        /// it); no record or an unreadable store keeps it locked (fail closed). The copy carries the stored report,
+        /// which is newer than the cached one after a confirmation; when the report alone cannot be read, the cached
+        /// one is kept (the lock still follows the record).
         /// </summary>
-        private async Task<bool> IsStillLockedAsync(string jobId)
+        private async Task<(PdfProcessingResponse Result, bool Locked)> FromStoreAsync(string jobId, PdfProcessingResponse cached)
         {
+            JobVerificationEntity? stored;
             try
             {
-                var stored = await _verificationStore.GetByJobAsync(jobId);
-                return stored is null || IsLocked(stored);
+                stored = await _verificationStore.GetByJobAsync(jobId);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Could not read verification record for job {JobId}; keeping it locked", jobId);
-                return true;
+                return (cached.WithLock(true), true);
             }
+            if (stored is null) return (cached.WithLock(true), true);
+
+            var locked = IsLocked(stored);
+            var result = cached.WithLock(locked);
+            try
+            {
+                result.Verification = JobVerificationStore.ReadReport(stored);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Stored verification report of job {JobId} cannot be read; showing the cached one", jobId);
+            }
+            return (result, locked);
         }
 
         [HttpGet("progress/{jobId}")]
@@ -429,18 +446,22 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 return NotFound(new { success = false, message = "Job not found" });
             }
 
-            // A blocked result's lock state comes from the store (an override unlocks it), never from the cache.
+            // A blocked result's lock state and report come from the store (an override or a fixed-barcode
+            // confirmation changes them), never from the cache.
             var result = job.Result;
+            var stage = job.Stage;
             if (result != null && IsBlockedResult(result))
             {
-                result = result.WithLock(await IsStillLockedAsync(jobId));
+                bool locked;
+                (result, locked) = await FromStoreAsync(jobId, result);
+                if (!locked && stage == ProcessingStage.VerificationFailed) stage = ProcessingStage.Completed;
             }
 
             return Ok(new
             {
                 success = true,
                 jobId = job.JobId,
-                stage = job.Stage.ToString(),
+                stage = stage.ToString(),
                 startTime = job.StartTime,
                 endTime = job.EndTime,
                 progress = job.Progress,

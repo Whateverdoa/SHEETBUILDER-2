@@ -61,6 +61,11 @@ public class JobVerificationStore : IJobVerificationStore
         await _db.SaveChangesAsync();
     }
 
+    /// <summary>A stored record's report, read the way it was written; throws when it cannot be read.</summary>
+    public static VerificationReport ReadReport(JobVerificationEntity record) =>
+        JsonSerializer.Deserialize<VerificationReport>(record.ReportJson, Json)
+        ?? throw new InvalidOperationException($"verification report of job {record.JobId} is empty");
+
     public Task<JobVerificationEntity?> GetByJobAsync(string jobId) =>
         _db.JobVerification.AsNoTracking().FirstOrDefaultAsync(v => v.JobId == jobId);
 
@@ -119,8 +124,7 @@ public class JobVerificationStore : IJobVerificationStore
         if (e.Outcome != nameof(VerificationOutcome.Blocked)) return new ConfirmFixedResult(ConfirmFixedStatus.NotBlocked, null);
 
         var readJson = e.ReportJson;
-        var report = JsonSerializer.Deserialize<VerificationReport>(readJson, Json)
-                     ?? throw new InvalidOperationException($"verification report of job {jobId} is empty");
+        var report = ReadReport(e);
         if (!report.FixedBarcodes.Any(f => f.ConfirmedBy is null))
             return new ConfirmFixedResult(ConfirmFixedStatus.NothingToConfirm, report);
 
