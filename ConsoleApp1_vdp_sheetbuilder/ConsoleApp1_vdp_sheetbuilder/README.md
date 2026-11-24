@@ -32,7 +32,7 @@ Process a PDF file for VDP sheet building.
   "success": true,
   "message": "PDF processed successfully!",
   "outputFileName": "processed_file_A180_REV.pdf",
-  "downloadUrl": "/uploads/processed_file_A180_REV.pdf",
+  "downloadUrl": "/api/pdf/jobs/{jobId}/download",
   "processingTime": "00:00:02.345",
   "inputPages": 10,
   "outputPages": 3
@@ -180,10 +180,19 @@ The API returns appropriate HTTP status codes:
 
 ## File Management
 
-- Uploaded files are temporarily stored in `wwwroot/uploads/`
+- Job files are stored in `FileStorage:Directory` (default `Data/files`, never inside `wwwroot`) and are only downloadable through the API, keyed by job id
 - Processed files are saved with unique names to avoid conflicts
 - Temporary files are automatically cleaned up after processing
 - File size limit: 100MB
+
+## Deploy Notes (CSV barcode verification release)
+
+- Outputs made before the deploy (in `wwwroot/uploads`) are no longer downloadable; cleanup ages them out.
+- Bookmarked or browser-persisted `/api/pdf/download/...` URLs now answer 404. Download via the job's `downloadUrl`.
+- Jobs in progress are lost on the restart (job state is in memory).
+- After a rollback, outputs written to `Data/files` are invisible to the old build.
+- After deploying, check the log for "Database initialized successfully". If the new `JobVerification` table cannot be read, every download answers 503 by design (even with verification Off).
+- The verification feature is optional: set the check to Off and behaviour is as before. It reads CSVs from the Cerm share (`Verification:CermRoot`), which is not needed when the check is Off. This build has no qpdf dependency.
 
 ## Security Considerations
 
