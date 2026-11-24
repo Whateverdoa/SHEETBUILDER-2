@@ -415,4 +415,49 @@ public class PdfPageInspectorTests : IDisposable
         Assert.True(report.Outcome == VerificationOutcome.Passed,
             report.Headline + "; " + string.Join("; ", report.Lanes.Select(l => l.Summary)));
     }
+    // Join rule on bare geometry: previous glyph from (0, 0) to (5.76, 0); next glyph starts gap pt after it.
+    private static bool JoinsAfterGap(float gap, float height, float fontSize) =>
+        PdfPageInspector.ContinuesWord((0, 0), (5.76f, 0), height, fontSize, (5.76f + gap, 0), (11.52f + gap, 0));
+
+    [Fact]
+    public void ContinuesWord_TallAscentFont_SpaceGapNotJoined()
+    {
+        // Ascent 0.95 em at 10 pt: 0.3 h = 2.85 pt would let a 0.25 em space (2.5 pt) through; the font-size cap
+        // (0.2 em = 2 pt) must not.
+        Assert.False(JoinsAfterGap(2.5f, 9.5f, 10));
+        Assert.False(JoinsAfterGap(2.8f, 9.5f, 10));
+    }
+
+    [Fact]
+    public void ContinuesWord_EtiflexGeometry_Joined()
+    {
+        // Frutiger LT Std Cn 12 pt as measured on S103096: h = 11.148, digits abut (gap 0).
+        Assert.True(JoinsAfterGap(0, 11.148f, 12));
+    }
+
+    [Theory]
+    [InlineData(1.95f, 9.5f, true)]   // tall ascent: font-size cap 2.0 pt binds
+    [InlineData(2.05f, 9.5f, false)]
+    [InlineData(1.75f, 6f, true)]     // short ascent 0.6 em: 0.3 h = 1.8 pt binds
+    [InlineData(1.85f, 6f, false)]
+    [InlineData(-1.85f, 9.5f, true)]  // overlap down to -0.2 h
+    [InlineData(-1.95f, 9.5f, false)]
+    public void ContinuesWord_NearThreshold(float gap, float height, bool joined) =>
+        Assert.Equal(joined, JoinsAfterGap(gap, height, 10));
+
+    [Fact]
+    public void Read_StaticTextThenNumberAfterSpaceGap_NotJoined()
+    {
+        // "Lot" in one show, then the number digit by digit one space width (0.278 em at 10 pt) further on.
+        var path = Fixture((doc, canvas) =>
+        {
+            var font = PdfFontFactory.CreateFont(StandardFonts.HELVETICA);
+            canvas.BeginText().SetFontAndSize(font, 10).MoveText(200, 100).ShowText("Lot").EndText();
+            DrawPerGlyph(canvas, "11880001", 200 + font.GetWidth("Lot", 10) + font.GetWidth(" ", 10), 100, 10);
+        });
+        using var inspector = Open(path);
+        var text = inspector.Read(1).Text;
+        Assert.Single(text, t => t.Text == "Lot");
+        Assert.Single(text, t => t.Text == "11880001");
+    }
 }

@@ -219,14 +219,40 @@ public sealed class PdfPageInspector : IPageInspector
     /// Across text-shows a glyph continues the word when it sits on the previous glyph's base line, right after
     /// it: Esko draws each digit of a number as its own text-show, and those digits must form one number.
     /// </summary>
+    // Thresholds for joining glyphs of different text-shows, relative to the previous glyph's height h.
+    private const float MinDirectionDot = 0.9998f;
+    private const float MaxBaselineOffset = 0.2f;
+    private const float MinGap = -0.2f;
+    private const float MaxGap = 0.3f;
+    // The gap is also capped at 0.2 em: with a tall ascent (Frutiger LT Std Cn, 0.93 em) 0.3 h would be 0.28 em,
+    // wider than a space (≥ 0.25 em), and "Lot" followed by a number in its own text-show would become one word.
+    private const float MaxGapEm = 0.2f;
+
+    /// <summary>
+    /// Whether a glyph drawn in a later text-show continues the word ending in the previous glyph: same base-line
+    /// direction, on the previous base line and starting right after it. Points are user-space base-line ends;
+    /// prevHeight is the previous glyph's base-line-to-ascent distance, prevFontSize its font size in user space.
+    /// </summary>
+    internal static bool ContinuesWord((float X, float Y) prevStart, (float X, float Y) prevEnd, float prevHeight,
+        float prevFontSize, (float X, float Y) start, (float X, float Y) end)
+    {
+        var (px, py) = (prevEnd.X - prevStart.X, prevEnd.Y - prevStart.Y);
+        var (gx, gy) = (end.X - start.X, end.Y - start.Y);
+        var pl = MathF.Sqrt(px * px + py * py);
+        var gl = MathF.Sqrt(gx * gx + gy * gy);
+        if (pl <= 0 || gl <= 0) return false;
+        var (ux, uy) = (px / pl, py / pl);
+        if (ux * gx / gl + uy * gy / gl < MinDirectionDot) return false;
+        var h = prevHeight > 0 ? prevHeight : prevFontSize;
+        var (dx, dy) = (start.X - prevEnd.X, start.Y - prevEnd.Y);
+        var along = ux * dx + uy * dy;
+        var across = MathF.Abs(ux * dy - uy * dx);
+        return across <= MaxBaselineOffset * h && along >= MinGap * h
+            && along <= MathF.Min(MaxGap * h, MaxGapEm * (prevFontSize > 0 ? prevFontSize : h));
+    }
+
     private sealed class WordListener : IEventListener
     {
-        // Thresholds for joining glyphs of different text-shows, relative to the previous glyph's height h.
-        private const float MinDirectionDot = 0.9998f;
-        private const float MaxBaselineOffset = 0.2f;
-        private const float MinGap = -0.2f;
-        private const float MaxGap = 0.3f;
-
         private readonly PageFrame _frame;
         private readonly List<Glyph> _glyphs = new();
         private int _show;
@@ -236,7 +262,7 @@ public sealed class PdfPageInspector : IPageInspector
         /// <summary>A glyph in content order (base line in user space, rendered x of its box's left and right
         /// middles), or a whitespace break when Text is null.</summary>
         private readonly record struct Glyph(string? Text, int Show, Vector? Start, Vector? End, float Height,
-            float Xa, float Xb);
+            float FontSize, float Xa, float Xb);
 
         /// <summary>The page's words in content order; call after the page content has been processed.</summary>
         public List<TextRun> BuildWords()
@@ -263,19 +289,9 @@ public sealed class PdfPageInspector : IPageInspector
             return runs;
         }
 
-        private static bool Continues(Glyph prev, Glyph g)
-        {
-            var prevDir = prev.End!.Subtract(prev.Start!);
-            var gDir = g.End!.Subtract(g.Start!);
-            if (prevDir.Length() <= 0 || gDir.Length() <= 0) return false;
-            var u = prevDir.Normalize();
-            if (u.Dot(gDir.Normalize()) < MinDirectionDot) return false;
-            var h = prev.Height;
-            var d = g.Start!.Subtract(prev.End!);
-            var along = u.Dot(d);
-            var across = Math.Abs(u.Get(0) * d.Get(1) - u.Get(1) * d.Get(0));
-            return across <= MaxBaselineOffset * h && along >= MinGap * h && along <= MaxGap * h;
-        }
+        private static bool Continues(Glyph prev, Glyph g) =>
+            ContinuesWord((prev.Start!.Get(0), prev.Start.Get(1)), (prev.End!.Get(0), prev.End.Get(1)), prev.Height,
+                prev.FontSize, (g.Start!.Get(0), g.Start.Get(1)), (g.End!.Get(0), g.End.Get(1)));
 
         public void EventOccurred(IEventData data, EventType type)
         {
@@ -288,7 +304,7 @@ public sealed class PdfPageInspector : IPageInspector
                 var text = ch.GetText();
                 if (string.IsNullOrEmpty(text) || text.All(char.IsWhiteSpace))
                 {
-                    _glyphs.Add(new Glyph(null, show, null, null, 0, 0, 0));
+                    _glyphs.Add(new Glyph(null, show, null, null, 0, 0, 0, 0));
                     continue;
                 }
                 var baseline = ch.GetBaseline();
@@ -299,7 +315,8 @@ public sealed class PdfPageInspector : IPageInspector
                 var xb = Mid(baseline.GetEndPoint(), ascent.GetEndPoint());
                 var height = ascent.GetStartPoint().Subtract(baseline.GetStartPoint()).Length();
                 if (height <= 0) height = fontSize;
-                _glyphs.Add(new Glyph(text, show, baseline.GetStartPoint(), baseline.GetEndPoint(), height, xa, xb));
+                _glyphs.Add(new Glyph(text, show, baseline.GetStartPoint(), baseline.GetEndPoint(), height, fontSize,
+                    xa, xb));
             }
         }
 

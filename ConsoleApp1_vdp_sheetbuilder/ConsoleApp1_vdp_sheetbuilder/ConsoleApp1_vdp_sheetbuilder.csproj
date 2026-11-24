@@ -9,6 +9,10 @@
 
 
     <ItemGroup>
+      <InternalsVisibleTo Include="ConsoleApp1_vdp_sheetbuilder.Tests" />
+    </ItemGroup>
+
+    <ItemGroup>
       <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
       <PackageReference Include="itext7" Version="8.0.5" />
       <PackageReference Include="PDFtoImage" Version="5.4.0" />
