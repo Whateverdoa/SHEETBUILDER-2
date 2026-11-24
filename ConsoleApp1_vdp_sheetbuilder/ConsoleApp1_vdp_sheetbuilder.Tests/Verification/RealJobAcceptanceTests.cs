@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.RegularExpressions;
 using ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 using Xunit.Abstractions;
 
@@ -23,11 +24,6 @@ public class RealJobAcceptanceTests
 
     private static string Dir => Environment.GetEnvironmentVariable("SHEETBUILDER_REAL_JOBS")!;
 
-    // SHEETBUILDER_REAL_JOBS_FULL=1 also runs Full mode on every job (~0.2 s/page/worker; 48k pages is ~40 min).
-    private static bool FullEverywhere => Environment.GetEnvironmentVariable("SHEETBUILDER_REAL_JOBS_FULL") == "1";
-
-    private static readonly string[] SmallJobs = { "weber-A17291-vdp1", "etiflex-S103096-vdp1" };
-
     public static IEnumerable<object[]> AllJobs() =>
         new[] { "weber-916202-vdp1", "weber-A17291-vdp1", "weber-A06234", "etiflex-S103096-vdp1" }.Select(j => new object[] { j });
 
@@ -41,57 +37,111 @@ public class RealJobAcceptanceTests
         return (pdf, csv);
     }
 
-    private VerificationReport Run(string pdf, string csvPath, VerificationMode mode)
+    private static readonly Dictionary<string, int> ExpectedRows = new()
+    {
+        ["weber-916202-vdp1"] = 50, ["weber-A17291-vdp1"] = 131, ["weber-A06234"] = 130, ["etiflex-S103096-vdp1"] = 100
+    };
+
+    private VerificationReport Run(string pdf, string csvPath)
     {
         var csv = VerificationCsv.Load(csvPath);
         var sw = Stopwatch.StartNew();
-        var report = CsvVerifier.Verify(csv, () => new PdfPageInspectorFactory().Open(pdf), mode,
+        var report = CsvVerifier.Verify(csv, () => new PdfPageInspectorFactory().Open(pdf), VerificationMode.Rolls,
             new VerificationOptions(), maxDegreeOfParallelism: 4);
-        _out.WriteLine($"{Path.GetFileNameWithoutExtension(pdf)} {mode}: {report.Outcome} in {sw.Elapsed.TotalSeconds:F1}s " +
+        _out.WriteLine($"{Path.GetFileNameWithoutExtension(pdf)} Rolls: {report.Outcome} in {sw.Elapsed.TotalSeconds:F1}s " +
                        $"({report.RowsChecked} rows of {report.CsvRows}, {report.PdfPages} pages) - {report.Headline}");
         foreach (var l in report.Lanes)
-            _out.WriteLine($"  {l.Summary} [ok {l.Ok}, wrong {l.Wrong}, not read {l.NotRead}, text wrong {l.TextWrong}]");
+            _out.WriteLine($"  {l.Summary} [ok {l.Ok}, wrong {l.Wrong}, not read {l.NotRead}, text wrong {l.TextWrong}, text not read {l.TextNotRead}]");
         foreach (var e in report.Examples.Take(5))
             _out.WriteLine($"  example row {e.Row} lane {e.Lane} {e.Kind}: expected {e.Expected}, actual {e.Actual}");
+        foreach (var m in report.RollProblems) _out.WriteLine($"  roll problem: {m}");
+        foreach (var m in report.RollWarnings) _out.WriteLine($"  roll warning: {m}");
+        foreach (var f in report.FixedBarcodes) _out.WriteLine($"  fixed barcode: {f.Message}");
         return report;
     }
 
-    private static void AssertPassed(VerificationReport r)
+    [RealJobTheory, MemberData(nameof(AllJobs))]
+    public void Rolls_RealJob_Passes(string job)
     {
-        Assert.True(r.Outcome is VerificationOutcome.Passed or VerificationOutcome.PassedWithWarnings,
-            $"{r.Outcome}: {r.Headline}; " + string.Join("; ", r.Lanes.Select(l => l.Summary)));
+        var p = Paths(job);
+        var r = Run(p.Pdf, p.Csv);
+        var detail = $"{r.Outcome}: {r.Headline}; " + string.Join("; ", r.Lanes.Select(l => l.Summary));
+        Assert.True(r.Outcome is VerificationOutcome.Passed or VerificationOutcome.PassedWithWarnings, detail);
+        Assert.Equal(RowSelectionKind.RollBoundaries, r.Selection);
         Assert.All(r.Lanes, l => { Assert.Equal(0, l.Wrong); Assert.Equal(0, l.TextWrong); });
+        Assert.Empty(r.RollProblems);
+        Assert.Empty(r.RollWarnings);
+        Assert.Empty(r.FixedBarcodes);
+        Assert.Equal(ExpectedRows[job], r.RowsChecked);
     }
 
-    [RealJobTheory, MemberData(nameof(AllJobs))]
-    public void Quick_RealJob_Passes(string job)
+    [RealJobTheory, InlineData("etiflex-S103096-vdp1")]
+    public void Rolls_Etiflex_PassedWithoutWarnings(string job)
     {
         var p = Paths(job);
-        AssertPassed(Run(p.Pdf, p.Csv, VerificationMode.Quick));
+        var r = Run(p.Pdf, p.Csv);
+        Assert.Equal(VerificationOutcome.Passed, r.Outcome);
+        Assert.All(r.Lanes, l => Assert.Equal(0, l.TextNotRead));
     }
 
     [RealJobTheory, MemberData(nameof(AllJobs))]
-    public void Full_RealJob_Passes(string job)
-    {
-        if (!FullEverywhere && !SmallJobs.Contains(job)) { _out.WriteLine($"{job}: Full skipped (set SHEETBUILDER_REAL_JOBS_FULL=1)"); return; }
-        var p = Paths(job);
-        AssertPassed(Run(p.Pdf, p.Csv, VerificationMode.Full));
-    }
-
-    [RealJobTheory, MemberData(nameof(AllJobs))]
-    public void Quick_SwappedKolom1AndKolom2_IsBlockedWithLane1Summary(string job)
+    public void Rolls_SwappedKolom1AndKolom2_IsBlockedWithLane1Summary(string job)
     {
         var p = Paths(job);
         var swapped = Path.Combine(Path.GetTempPath(), "swap_" + Guid.NewGuid().ToString("N") + ".csv");
         try
         {
             WriteSwapped(p.Csv, swapped);
-            var r = Run(p.Pdf, swapped, VerificationMode.Quick);
+            var r = Run(p.Pdf, swapped);
             Assert.Equal(VerificationOutcome.Blocked, r.Outcome);
             var lane1 = r.Lanes.Single(l => l.Lane == 1).Summary;
             Assert.Matches(@"^lane 1: \d+/\d+ barcodes contain Kolom_2, expected Kolom_1$", lane1);
         }
         finally { try { File.Delete(swapped); } catch { } }
+    }
+
+    private static readonly Regex RangeSegment = new(
+        @"(?:^|\|)\s*(?<from>[A-Za-z0-9]+)\s*[-–]\s*(?<to>[A-Za-z0-9]+)\s*(?:\||$)", RegexOptions.CultureInvariant);
+
+    // D2736001 -> D2736002: adds 1 to the digit tail, keeping prefix and width.
+    private static string BumpTail(string value)
+    {
+        var m = Regex.Match(value, @"^(?<prefix>.*?)(?<digits>\d+)$");
+        Assert.True(m.Success, $"no numeric tail in '{value}'");
+        var d = m.Groups["digits"].Value;
+        return m.Groups["prefix"].Value + (long.Parse(d) + 1).ToString().PadLeft(d.Length, '0');
+    }
+
+    [RealJobTheory, MemberData(nameof(AllJobs))]
+    public void Rolls_AlteredRollText_IsBlockedWithRollMessage(string job)
+    {
+        var p = Paths(job);
+        var csv = VerificationCsv.Load(p.Csv);
+        var rolls = RollStructure.Analyse(csv, new VerificationOptions().CoveringBackgrounds);
+        var roll2 = rolls.Rolls(1).Where(r => !r.IsStrip).Single(r => r.Number == 2);
+        var (row, text) = rolls.BlockBefore(roll2)!.Texts[^1];
+        var m = RangeSegment.Match(text);
+        Assert.True(m.Success, $"{job}: lane 1 roll 2 text '{text}' has no range");
+        var altered = text.Substring(0, m.Groups["from"].Index) + BumpTail(m.Groups["from"].Value)
+            + text.Substring(m.Groups["from"].Index + m.Groups["from"].Length,
+                m.Groups["to"].Index - (m.Groups["from"].Index + m.Groups["from"].Length))
+            + BumpTail(m.Groups["to"].Value) + text.Substring(m.Groups["to"].Index + m.Groups["to"].Length);
+
+        var lines = File.ReadAllLines(p.Csv, Encoding.UTF8);
+        Assert.Contains(text, lines[row]);
+        var idx = lines[row].IndexOf(text, StringComparison.Ordinal);
+        lines[row] = lines[row].Substring(0, idx) + altered + lines[row].Substring(idx + text.Length);
+
+        var copy = Path.Combine(Path.GetTempPath(), "altered_" + Guid.NewGuid().ToString("N") + ".csv");
+        try
+        {
+            File.WriteAllLines(copy, lines, new UTF8Encoding(false));
+            _out.WriteLine($"{job}: row {row} lane 1 text '{text}' -> '{altered}'");
+            var r = Run(p.Pdf, copy);
+            Assert.Equal(VerificationOutcome.Blocked, r.Outcome);
+            Assert.Contains(r.RollProblems, x => Regex.IsMatch(x, @"^lane 1 roll 2: roll text says \S+ - \S+, CSV roll runs \S+ - \S+$"));
+        }
+        finally { try { File.Delete(copy); } catch { } }
     }
 
     // Swaps the Kolom_1 and Kolom_2 values on every row (the file is plain comma-separated; fields are unquoted).
