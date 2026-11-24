@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ConsoleApp1_vdp_sheetbuilder.Data;
@@ -144,8 +143,7 @@ VALUES ({scope}, {f.Symbology}, {f.Value}, {name}, {reason}, {jobId}, {e.CsvPath
                                                          && string.Equals(a.Value, f.Value, StringComparison.Ordinal))
                            ?? throw new InvalidOperationException(
                                $"fixed barcode {f.Symbology} '{f.Value}' has no confirmation in scope {scope} after storing it");
-            var note = $"fixed barcode {f.Symbology} '{f.Value}' confirmed by {approval.ConfirmedBy} on " +
-                       approval.ConfirmedAt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var note = FixedBarcodeNote.Confirmed(f.Symbology, f.Value, approval.ConfirmedBy, approval.ConfirmedAt);
             if (!notes.Contains(note)) notes.Add(note);
             return f with { ConfirmedBy = approval.ConfirmedBy, ConfirmedAt = approval.ConfirmedAt, Message = note };
         }).ToList();

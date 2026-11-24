@@ -27,6 +27,28 @@ public record FixedBarcodeFinding(
     string Symbology, string Value, IReadOnlyList<int> Lanes, int Rows, string? ConfirmedBy, DateTime? ConfirmedAt,
     string Message);
 
+/// <summary>The note shown for a fixed barcode an operator confirmed as fixed artwork.</summary>
+public static class FixedBarcodeNote
+{
+    /// <summary>Dated with the server's local day (confirmations are stored in UTC).</summary>
+    public static string Confirmed(string symbology, string value, string confirmedBy, DateTime confirmedAt) =>
+        Confirmed(symbology, value, confirmedBy, confirmedAt, TimeZoneInfo.Local);
+
+    /// <summary>
+    /// <paramref name="confirmedAt"/> is UTC; an unspecified kind (as SQLite returns it) is read as UTC too. A local
+    /// value is used as is. The date is the day in <paramref name="zone"/>, as yyyy-MM-dd.
+    /// </summary>
+    public static string Confirmed(string symbology, string value, string confirmedBy, DateTime confirmedAt,
+        TimeZoneInfo zone)
+    {
+        var local = confirmedAt.Kind == DateTimeKind.Local
+            ? confirmedAt
+            : TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(confirmedAt, DateTimeKind.Utc), zone);
+        return $"fixed barcode {symbology} '{value}' confirmed by {confirmedBy} on " +
+               local.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+    }
+}
+
 public record VerificationReport(
     VerificationOutcome Outcome,
     string Headline,

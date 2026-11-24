@@ -211,8 +211,11 @@ public class JobVerificationStoreTests : IDisposable
     private static VerificationReport Stored(Data.Entities.JobVerificationEntity e) =>
         JsonSerializer.Deserialize<VerificationReport>(e.ReportJson, ReportJson)!;
 
+    // ConfirmedAt is UTC (unspecified once read back from SQLite); the note shows the server's local day.
     private static string Note(string name, DateTime at, string value = "ORD5001") =>
-        $"fixed barcode CODE_128 '{value}' confirmed by {name} on " + at.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        $"fixed barcode CODE_128 '{value}' confirmed by {name} on " +
+        TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(at, DateTimeKind.Utc), TimeZoneInfo.Local)
+            .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     private async Task<long> ConfirmationRows()
     {

@@ -328,7 +328,8 @@ wired to a constant column (e.g. an order number). New rule:
 - **Scope**: a confirmation is remembered per customer/format = the Cerm folder of the CSV (its first two
   path segments relative to `CermRoot`, e.g. `Weber/40x25`, compared case-insensitively), per symbology +
   value. A later job in the same customer/format with the same fixed barcode passes without asking; the
-  report notes `fixed barcode CODE_128 'ORD5001' confirmed by Mike on 2026-11-24`. When the CSV has no
+  report notes `fixed barcode CODE_128 'ORD5001' confirmed by Mike on 2026-11-24`. The date is the server's
+  local day (confirmations are stored in UTC), so a confirmation just after local midnight shows that day. When the CSV has no
   Cerm key (outside `CermRoot`, or fewer than three path segments below it), the confirmation applies to
   that job only.
 - New table `FixedBarcodeConfirmation`, created with an explicit `CREATE TABLE IF NOT EXISTS` in

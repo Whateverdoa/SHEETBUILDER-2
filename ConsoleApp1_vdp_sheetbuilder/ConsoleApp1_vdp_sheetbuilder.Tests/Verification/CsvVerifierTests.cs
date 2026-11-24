@@ -880,6 +880,35 @@ public class CsvVerifierTests
         Assert.Equal(new[] { Fixed }, report.StaticBarcodes);
     }
 
+    // Confirmations are stored in UTC; the note names the server's local day, so a confirmation just after local
+    // midnight is not dated the day before.
+    [Fact]
+    public void ConfirmationNote_UsesLocalDate()
+    {
+        var plusOne = TimeZoneInfo.CreateCustomTimeZone("UTC+1", TimeSpan.FromHours(1), "UTC+1", "UTC+1");
+        var justAfterMidnight = new DateTime(2026, 11, 23, 23, 30, 0, DateTimeKind.Utc);
+
+        Assert.Equal("fixed barcode CODE_128 'ORD5001' confirmed by Mike on 2026-11-24",
+            FixedBarcodeNote.Confirmed("CODE_128", Fixed, "Mike", justAfterMidnight, plusOne));
+        // SQLite hands the stored UTC value back unspecified: still read as UTC.
+        Assert.Equal("fixed barcode CODE_128 'ORD5001' confirmed by Mike on 2026-11-24",
+            FixedBarcodeNote.Confirmed("CODE_128", Fixed, "Mike", DateTime.SpecifyKind(justAfterMidnight, DateTimeKind.Unspecified), plusOne));
+    }
+
+    [Fact]
+    public void FixedBarcode_Approved_NoteHasServerLocalDate()
+    {
+        var csv = RealLike();
+        var at = new DateTime(2026, 11, 23, 23, 30, 0, DateTimeKind.Utc);
+        var approval = MikeApproval with { ConfirmedAt = DateTime.SpecifyKind(at, DateTimeKind.Unspecified) };
+
+        var report = CsvVerifier.Verify(csv, WithFixed(40, _ => true, AllLanes), VerificationMode.Rolls, Options,
+            approvals: new[] { approval });
+
+        var localDay = TimeZoneInfo.ConvertTimeFromUtc(at, TimeZoneInfo.Local).ToString("yyyy-MM-dd");
+        Assert.Equal(new[] { $"fixed barcode CODE_128 'ORD5001' confirmed by Mike on {localDay}" }, report.Notes);
+    }
+
     [Fact]
     public void FixedBarcode_Approved_ViaParallelOverload()
     {

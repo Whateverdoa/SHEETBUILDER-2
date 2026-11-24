@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Runtime.ExceptionServices;
 
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
@@ -269,8 +268,7 @@ public static class CsvVerifier
                     .OrderBy(a => a.ConfirmedAt).FirstOrDefault();
                 if (approval is not null)
                 {
-                    var note = $"fixed barcode {symbology} '{value}' confirmed by {approval.ConfirmedBy} on " +
-                               approval.ConfirmedAt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    var note = FixedBarcodeNote.Confirmed(symbology, value, approval.ConfirmedBy, approval.ConfirmedAt);
                     return new FixedBarcodeFinding(symbology, value, lanes, o.Rows, approval.ConfirmedBy, approval.ConfirmedAt, note);
                 }
                 var how = o.Rows >= Readings.Length ? "every label" : $"{o.Rows} of {Readings.Length} checked labels";
