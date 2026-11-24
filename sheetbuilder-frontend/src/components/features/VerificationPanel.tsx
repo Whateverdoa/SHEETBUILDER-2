@@ -82,6 +82,12 @@ export function VerificationPanel({ verification, className }: VerificationPanel
         </p>
       )}
 
+      {verification?.csvPath && (
+        <p className="text-xs text-slate-600 dark:text-slate-400 break-all" data-testid="verification-csv">
+          CSV used: {verification.csvPath}
+        </p>
+      )}
+
       {checked && (notRead > 0 || textNotRead > 0) && (
         <p className="text-xs text-amber-800 dark:text-amber-300">
           {[

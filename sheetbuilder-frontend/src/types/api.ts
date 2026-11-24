@@ -40,6 +40,8 @@ export interface VerificationReport {
   lanes: LaneReport[]
   examples: VerificationExample[]
   staticBarcodes: unknown[]
+  /** CSV used for the check, relative to the Cerm root; absent when no CSV was used. */
+  csvPath?: string | null
 }
 
 export interface CsvLookupResult {

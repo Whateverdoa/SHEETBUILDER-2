@@ -112,6 +112,16 @@ describe('VerificationPanel', () => {
     expect(screen.getByText('lane 1: 18/20 OK, 2 not read')).toBeInTheDocument()
   })
 
+  it('names the CSV that was used', () => {
+    render(<VerificationPanel verification={{ ...blockedReport, csvPath: 'Klant/F/J1/csv/J1_vdp1.csv' }} />)
+    expect(screen.getByText('CSV used: Klant/F/J1/csv/J1_vdp1.csv')).toBeInTheDocument()
+  })
+
+  it('shows no CSV line when the report has no csvPath', () => {
+    render(<VerificationPanel verification={blockedReport} />)
+    expect(screen.queryByTestId('verification-csv')).not.toBeInTheDocument()
+  })
+
   it('shows up to 20 examples, collapsed until asked', async () => {
     const user = userEvent.setup()
     render(<VerificationPanel verification={blockedReport} />)
@@ -330,6 +340,27 @@ describe('ProcessingForm CSV lookup', () => {
     await waitFor(() => expect(onComplete).toHaveBeenCalled())
     const request = processSpy.mock.calls[0][0]
     expect(request.verificationMode).toBe('Full')
+    expect(request.csvPath).toBeUndefined()
+  })
+
+  it('does not wait for the CSV lookup when the check is Off', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'locateCsv').mockReturnValue(new Promise<CsvLookupResult>(() => {}))
+    const processSpy = vi.spyOn(apiClient, 'processPdf').mockResolvedValue(
+      response({ verification: report({ outcome: 'NotChecked', headline: 'Not checked: verification is off', mode: 'Off' }) })
+    )
+    const onComplete = vi.fn()
+
+    const { container } = renderWithClient(<ProcessingForm onProcessingComplete={onComplete} />)
+    await addFiles(user, container, [pdf('A17291 vdp2.pdf')])
+    await screen.findByText('Looking up CSV…')
+
+    await user.selectOptions(screen.getByLabelText('CSV check'), 'Off')
+    await user.click(screen.getByRole('button', { name: /process pdf/i }))
+
+    await waitFor(() => expect(onComplete).toHaveBeenCalled())
+    const request = processSpy.mock.calls[0][0]
+    expect(request.verificationMode).toBe('Off')
     expect(request.csvPath).toBeUndefined()
   })
 })

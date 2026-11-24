@@ -250,10 +250,12 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
         setCurrentStage(`Processing file ${i + 1} of ${selectedFiles.length} (${queueProgress}% complete)`)
 
         // A lookup may still be running (up to ~20 s on a cold Cerm index); wait for it rather than skip the check.
-        if (csv.get(file)?.status === 'loading') {
+        // With the check off no CSV is needed, so never wait for (or send) one.
+        const checking = data.verificationMode !== 'Off'
+        if (checking && csv.get(file)?.status === 'loading') {
           setCurrentStage(`Waiting for CSV lookup of ${file.name}…`)
         }
-        const csvPath = await csv.resolveCsvPath(file)
+        const csvPath = checking ? await csv.resolveCsvPath(file) : undefined
 
         const request: PdfProcessingRequest = {
           pdfFile: file,
