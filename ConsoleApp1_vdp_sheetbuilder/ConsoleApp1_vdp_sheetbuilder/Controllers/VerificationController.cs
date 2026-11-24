@@ -188,16 +188,18 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     new { message = "Verification records cannot be updated right now; try again later." });
             }
 
+            // A 409 carries a code the client acts on (not-blocked, already-overridden, nothing-to-confirm): the job
+            // changed under the operator, so the client refreshes the job's status rather than parse the message.
             switch (result.Status)
             {
                 case ConfirmFixedStatus.NotFound:
                     return NotFound(new { message = "No verification result for this job." });
                 case ConfirmFixedStatus.NotBlocked:
-                    return Conflict(new { message = "This job is not blocked." });
+                    return Conflict(new { message = "This job is not blocked.", code = "not-blocked" });
                 case ConfirmFixedStatus.AlreadyOverridden:
-                    return Conflict(new { message = "This job has already been overridden." });
+                    return Conflict(new { message = "This job has already been overridden.", code = "already-overridden" });
                 case ConfirmFixedStatus.NothingToConfirm:
-                    return Conflict(new { message = "This job has no unconfirmed fixed barcode." });
+                    return Conflict(new { message = "This job has no unconfirmed fixed barcode.", code = "nothing-to-confirm" });
                 case ConfirmFixedStatus.Invalid:
                     // Name and reason were checked above and the scope is never blank; kept for completeness.
                     return BadRequest(new { message = "The confirmation is not valid." });

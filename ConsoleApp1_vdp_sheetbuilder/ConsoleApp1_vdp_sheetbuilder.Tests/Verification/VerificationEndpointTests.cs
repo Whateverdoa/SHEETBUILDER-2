@@ -436,6 +436,7 @@ public sealed class VerificationEndpointTests : IDisposable
         public string? DownloadUrl { get; set; }
         public VerificationReport? Verification { get; set; }
         public string? Message { get; set; }
+        public string? Code { get; set; }
     }
 
     private static Task<HttpResponseMessage> ConfirmAsync(HttpClient client, string jobId, string? name, string? reason) =>
@@ -654,22 +655,25 @@ public sealed class VerificationEndpointTests : IDisposable
         using (var r = await ConfirmAsync(client, "nope", "Mike", FixedReason))
             Assert.Equal(HttpStatusCode.NotFound, r.StatusCode);
 
-        async Task Conflict(string jobId, string message)
+        // The code is what the client acts on; the message is for the operator.
+        async Task Conflict(string jobId, string message, string code)
         {
             using var r = await ConfirmAsync(client, jobId, "Mike", FixedReason);
             Assert.Equal(HttpStatusCode.Conflict, r.StatusCode);
-            Assert.Equal(message, (await r.Content.ReadFromJsonAsync<ConfirmDto>(Json))!.Message);
+            var body = (await r.Content.ReadFromJsonAsync<ConfirmDto>(Json))!;
+            Assert.Equal(message, body.Message);
+            Assert.Equal(code, body.Code);
         }
 
         var open = await RunJobAsync(client, Form(blocked: false));
-        await Conflict(open.JobId!, "This job is not blocked.");
+        await Conflict(open.JobId!, "This job is not blocked.", "not-blocked");
 
         var plain = await RunJobAsync(client, Form(blocked: true)); // blocked by an unreadable CSV only
-        await Conflict(plain.JobId!, "This job has no unconfirmed fixed barcode.");
+        await Conflict(plain.JobId!, "This job has no unconfirmed fixed barcode.", "nothing-to-confirm");
 
         var overridden = await FixedBlockedJobAsync(app, client);
         using (await OverrideAsync(client, overridden, "Checked by hand - Mike")) { }
-        await Conflict(overridden, "This job has already been overridden.");
+        await Conflict(overridden, "This job has already been overridden.", "already-overridden");
     }
 
     [Fact]
