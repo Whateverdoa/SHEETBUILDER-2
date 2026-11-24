@@ -323,27 +323,6 @@ public class CsvVerifierTests
     }
 
     [Fact]
-    public void StaticBarcode_IsIgnoredAndReported()
-    {
-        var csv = RealLike();
-        var pages = new FakePages(40, (p, _) =>
-        {
-            var page = Page(p, 3);
-            var codes = page.Barcodes.Append(new DecodedBarcode("8712345678906", "EAN13", 320)).ToList();
-            return page with { Barcodes = codes };
-        });
-
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
-
-        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
-        Assert.Equal(new[] { "8712345678906" }, report.StaticBarcodes);
-        Assert.Equal(
-            "Passed: 20 rows checked, all barcodes and printed numbers match the CSV (ignored static barcode 8712345678906)",
-            report.Headline);
-        Assert.Equal("lane 2: 20/20 OK", report.Lanes[1].Summary);
-    }
-
-    [Fact]
     public void ModeOff_NotChecked()
     {
         var csv = RealLike();
@@ -405,44 +384,6 @@ public class CsvVerifierTests
         Assert.Equal("Kolom_2", report.Lanes[0].ContainsColumn);
         Assert.Equal("lane 2: 20/20 OK", report.Lanes[1].Summary);
         Assert.Equal(new RowProblem(2, 1, V(2, 1), V(2, 2), "wrong"), report.Examples[0]);
-    }
-
-    [Fact]
-    public void StaticBarcode_MissingOnSomeRows_StillIgnored()
-    {
-        var csv = RealLike();
-        var shown = 0;
-        var withStatic = new HashSet<int>();
-        foreach (var r in RealLikeCheckedRows)
-            if (shown++ < 15) withStatic.Add(r); // static on 15 of the 20 checked rows
-        var pages = new FakePages(40, (p, _) =>
-        {
-            var page = Page(p, 3);
-            if (!withStatic.Contains(p)) return page;
-            return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode("8712345678906", "EAN_13", 320)).ToList() };
-        });
-
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
-
-        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
-        Assert.Equal(new[] { "8712345678906" }, report.StaticBarcodes);
-    }
-
-    [Fact]
-    public void Blocked_HeadlineAlsoNamesIgnoredStaticBarcode()
-    {
-        var csv = RealLike();
-        var pages = new FakePages(40, (p, _) =>
-        {
-            var page = Page(p, 3, barcode: k => k == 2 ? V(p, 1) : V(p, k));
-            return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode("8712345678906", "EAN_13", 320)).ToList() };
-        });
-
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
-
-        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
-        Assert.StartsWith("Blocked: ", report.Headline);
-        Assert.EndsWith("(ignored static barcode 8712345678906)", report.Headline);
     }
 
     [Fact]
@@ -517,6 +458,7 @@ public class CsvVerifierTests
             Assert.Equal(seq.Lanes, other.Lanes);
             Assert.Equal(seq.Examples, other.Examples);
             Assert.Equal(seq.StaticBarcodes, other.StaticBarcodes);
+            Assert.Equal(seq.FixedBarcodes.Select(f => f.Message), other.FixedBarcodes.Select(f => f.Message));
         }
         // Lane 3's rolls between its stans rows (multiples of 7) are at most 6 rows, so every row of them is a
         // boundary row: rows 2-200 minus 28 multiples of 7, plus row 196 (last 5 rows of lanes 1, 2, 4).
@@ -796,5 +738,255 @@ public class CsvVerifierTests
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Contains(report.Examples, e => e.Row == 2 && e.Expected == "" && e.Kind == "wrong");
         Assert.DoesNotContain(report.Examples, e => e.Row is 1 or 3 && e.Kind == "wrong");
+    }
+
+    // ---- Fixed barcodes (addendum 2026-11-24 §4): a non-CSV barcode with one value on at least half of the checked
+    // rows blocks until an operator confirms it as fixed artwork.
+
+    private const string Fixed = "ORD5001";
+
+    // Every page as Page(), plus CODE_128 "ORD5001" next to the barcode of the given lanes on the given rows.
+    // perLane(row, lane) overrides the lane barcodes (null = not read).
+    private static FakePages WithFixed(int rows, Func<int, bool> on, int[] lanes,
+        Func<int, int, string?>? perLane = null) =>
+        new(rows, (p, _) =>
+        {
+            var page = Page(p, 3, barcode: perLane is null ? null : k => perLane(p, k));
+            if (!on(p)) return page;
+            var extra = lanes.Select(k => new DecodedBarcode(Fixed, "CODE_128", Centres[k - 1] + 40));
+            return page with { Barcodes = page.Barcodes.Concat(extra).ToList() };
+        });
+
+    private static readonly int[] AllLanes = { 1, 2, 3 };
+
+    private static readonly FixedBarcodeApproval MikeApproval =
+        new("CODE_128", Fixed, "Mike", new DateTime(2026, 11, 24, 14, 30, 0));
+
+    [Fact]
+    public void FixedBarcode_Unconfirmed_Blocks()
+    {
+        var csv = RealLike();
+        var pages = WithFixed(40, _ => true, AllLanes);
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        const string message =
+            "extra barcode found in lanes 1–3: CODE_128 'ORD5001', same on every label — is this fixed artwork?";
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal($"Blocked: {message}", report.Headline);
+        var finding = Assert.Single(report.FixedBarcodes);
+        Assert.Equal(message, finding.Message);
+        Assert.Equal("CODE_128", finding.Symbology);
+        Assert.Equal(Fixed, finding.Value);
+        Assert.Equal(new[] { 1, 2, 3 }, finding.Lanes);
+        Assert.Equal(20, finding.Rows);
+        Assert.Null(finding.ConfirmedBy);
+        Assert.Null(finding.ConfirmedAt);
+        Assert.Equal(VerificationOutcome.Passed, report.OutcomeIfFixedConfirmed);
+        Assert.Equal("Passed: 20 rows checked, all barcodes and printed numbers match the CSV", report.HeadlineIfFixedConfirmed);
+        Assert.Equal(new[] { Fixed }, report.StaticBarcodes);
+        Assert.Empty(report.Notes);
+        // Neither wrong nor a misread: the fixed barcode is reported once, as a fixed barcode.
+        Assert.All(report.Lanes, l => Assert.Equal("lane " + l.Lane + ": 20/20 OK", l.Summary));
+        Assert.Equal(0, report.IgnoredMisreads);
+        Assert.Empty(report.Examples);
+    }
+
+    [Fact]
+    public void FixedBarcode_OnSomeRows_SaysHowMany()
+    {
+        var csv = RealLike();
+        var on = RealLikeCheckedRows.Take(15).ToHashSet();
+        var pages = WithFixed(40, on.Contains, new[] { 2 });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        var finding = Assert.Single(report.FixedBarcodes);
+        Assert.Equal(
+            "extra barcode found in lane 2: CODE_128 'ORD5001', same on 15 of 20 checked labels — is this fixed artwork?",
+            finding.Message);
+        Assert.Equal(15, finding.Rows);
+        Assert.Equal(new[] { 2 }, finding.Lanes);
+    }
+
+    [Fact]
+    public void FixedBarcode_InLanesApart_ListsThemWithComma()
+    {
+        var csv = RealLike();
+        var pages = WithFixed(40, _ => true, new[] { 1, 3 });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(
+            "extra barcode found in lanes 1, 3: CODE_128 'ORD5001', same on every label — is this fixed artwork?",
+            Assert.Single(report.FixedBarcodes).Message);
+    }
+
+    [Fact]
+    public void FixedBarcode_Approved_PassesWithNote()
+    {
+        var csv = RealLike();
+        var pages = WithFixed(40, _ => true, AllLanes);
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options, approvals: new[] { MikeApproval });
+
+        const string note = "fixed barcode CODE_128 'ORD5001' confirmed by Mike on 2026-11-24";
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Equal("Passed: 20 rows checked, all barcodes and printed numbers match the CSV", report.Headline);
+        Assert.Equal(new[] { note }, report.Notes);
+        var finding = Assert.Single(report.FixedBarcodes);
+        Assert.Equal(note, finding.Message);
+        Assert.Equal("Mike", finding.ConfirmedBy);
+        Assert.Equal(MikeApproval.ConfirmedAt, finding.ConfirmedAt);
+        Assert.Null(report.OutcomeIfFixedConfirmed);
+        Assert.Null(report.HeadlineIfFixedConfirmed);
+        Assert.Equal(new[] { Fixed }, report.StaticBarcodes);
+    }
+
+    [Fact]
+    public void FixedBarcode_Approved_ViaParallelOverload()
+    {
+        var csv = RealLike();
+        var report = CsvVerifier.Verify(csv, () => WithFixed(40, _ => true, AllLanes), VerificationMode.Rolls, Options,
+            maxDegreeOfParallelism: 2, approvals: new[] { MikeApproval });
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Equal("Mike", Assert.Single(report.FixedBarcodes).ConfirmedBy);
+    }
+
+    [Theory]
+    [InlineData("QR_CODE", Fixed)]
+    [InlineData("code_128", Fixed)]
+    [InlineData("CODE_128", "ord5001")]
+    public void FixedBarcode_ApprovalForOtherSymbologyOrValue_StillBlocks(string symbology, string value)
+    {
+        var csv = RealLike();
+        var pages = WithFixed(40, _ => true, AllLanes);
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options,
+            approvals: new[] { new FixedBarcodeApproval(symbology, value, "Mike", new DateTime(2026, 11, 24)) });
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Null(Assert.Single(report.FixedBarcodes).ConfirmedBy);
+        Assert.Empty(report.Notes);
+    }
+
+    [Fact]
+    public void FixedBarcode_PlusWrongLane_NoReleaseOutcome()
+    {
+        var csv = RealLike();
+        // Lane 2's barcode carries Kolom_1.
+        var pages = WithFixed(40, _ => true, AllLanes, perLane: (p, k) => k == 2 ? V(p, 1) : V(p, k));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Single(report.FixedBarcodes);
+        Assert.Equal("Blocked: lane 2: 20/20 barcodes contain Kolom_1, expected Kolom_2; "
+            + report.FixedBarcodes[0].Message, report.Headline);
+        Assert.Null(report.OutcomeIfFixedConfirmed);
+        Assert.Null(report.HeadlineIfFixedConfirmed);
+    }
+
+    [Fact]
+    public void FixedBarcode_PlusRollTextProblem_NoReleaseOutcome()
+    {
+        // Lane 1's roll 2 is introduced with a range shifted by one (see RollTextProblem_BlocksAndIsInHeadline).
+        var csv = Csv(40, 3, (r, _) => r == 1 || r == 21,
+            (r, k) => r == 21 && k == 1 ? $"Rol 02 | {V(23, 1)} - {V(41, 1)} | 19 etiketten" : null);
+        var pages = WithFixed(40, _ => true, AllLanes);
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Single(report.RollProblems);
+        Assert.Single(report.FixedBarcodes);
+        Assert.Equal($"Blocked: {report.RollProblems[0]}; {report.FixedBarcodes[0].Message}", report.Headline);
+        Assert.Null(report.OutcomeIfFixedConfirmed);
+        Assert.Null(report.HeadlineIfFixedConfirmed);
+    }
+
+    [Fact]
+    public void FixedBarcode_PlusNotReadWarning_ReleaseIsPassedWithWarnings()
+    {
+        var csv = RealLike();
+        var pages = WithFixed(40, _ => true, AllLanes, perLane: (p, k) => p == 3 && k == 2 ? null : V(p, k));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal(VerificationOutcome.PassedWithWarnings, report.OutcomeIfFixedConfirmed);
+        Assert.Equal("Passed with warnings: 20 rows checked, 1 barcode not read", report.HeadlineIfFixedConfirmed);
+    }
+
+    [Fact]
+    public void FixedBarcode_Approved_ButWrongLane_StillBlocksWithNote()
+    {
+        var csv = RealLike();
+        var pages = WithFixed(40, _ => true, AllLanes, perLane: (p, k) => k == 2 ? V(p, 1) : V(p, k));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options, approvals: new[] { MikeApproval });
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal("Blocked: lane 2: 20/20 barcodes contain Kolom_1, expected Kolom_2", report.Headline);
+        Assert.Equal(new[] { "fixed barcode CODE_128 'ORD5001' confirmed by Mike on 2026-11-24" }, report.Notes);
+        Assert.Null(report.OutcomeIfFixedConfirmed);
+    }
+
+    [Fact]
+    public void VariableNonCsvBarcode_StillWrong()
+    {
+        var csv = RealLike();
+        // Another symbology in lane 2 on every row, a different non-CSV value per row: a real barcode wired wrong.
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3);
+            return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode("ORD" + (5000 + p), "CODE_128", 340)).ToList() };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal(20, report.Lanes[1].Wrong);
+        Assert.Empty(report.FixedBarcodes);
+        Assert.Empty(report.StaticBarcodes);
+        Assert.Null(report.OutcomeIfFixedConfirmed);
+    }
+
+    [Fact]
+    public void SporadicMisread_StillIgnored()
+    {
+        var csv = RealLike();
+        var pages = WithStray(40, p => p is 2 or 3, "32732238", "EAN_8", 130);
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Equal(2, report.IgnoredMisreads);
+        Assert.Empty(report.FixedBarcodes);
+        Assert.Null(report.OutcomeIfFixedConfirmed);
+    }
+
+    [Fact]
+    public void FixedBarcode_AndSporadicMisread_HeadlinesKeepTheMisreadCount()
+    {
+        var csv = RealLike();
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3);
+            var codes = page.Barcodes.Append(new DecodedBarcode(Fixed, "CODE_128", 340));
+            if (p is 2 or 3) codes = codes.Append(new DecodedBarcode("32732238", "EAN_8", 130));
+            return page with { Barcodes = codes.ToList() };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal(2, report.IgnoredMisreads);
+        Assert.Equal("Blocked: " + report.FixedBarcodes.Single().Message + " (ignored 2 misreads in another symbology)",
+            report.Headline);
+        Assert.Equal("Passed: 20 rows checked, all barcodes and printed numbers match the CSV"
+            + " (ignored 2 misreads in another symbology)", report.HeadlineIfFixedConfirmed);
     }
 }

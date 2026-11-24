@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.ExceptionServices;
 
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
@@ -18,19 +19,22 @@ public static class CsvVerifier
     /// </summary>
     public static VerificationReport Verify(VerificationCsv csv, Func<IPageInspector> openInspector,
         VerificationMode mode, VerificationOptions options, Action<int, int>? onRowChecked = null,
-        int maxDegreeOfParallelism = 1)
+        int maxDegreeOfParallelism = 1, IReadOnlyCollection<FixedBarcodeApproval>? approvals = null)
     {
         using var main = openInspector();
-        return Run(csv, main, openInspector, mode, options, onRowChecked, Math.Max(1, maxDegreeOfParallelism));
+        return Run(csv, main, openInspector, mode, options, onRowChecked, Math.Max(1, maxDegreeOfParallelism),
+            approvals ?? Array.Empty<FixedBarcodeApproval>());
     }
 
     /// <summary>Single-inspector, sequential verification. The caller keeps ownership of <paramref name="pages"/>.</summary>
     public static VerificationReport Verify(VerificationCsv csv, IPageInspector pages, VerificationMode mode,
-        VerificationOptions options, Action<int, int>? onRowChecked = null) =>
-        Run(csv, pages, null, mode, options, onRowChecked, 1);
+        VerificationOptions options, Action<int, int>? onRowChecked = null,
+        IReadOnlyCollection<FixedBarcodeApproval>? approvals = null) =>
+        Run(csv, pages, null, mode, options, onRowChecked, 1, approvals ?? Array.Empty<FixedBarcodeApproval>());
 
     private static VerificationReport Run(VerificationCsv csv, IPageInspector main, Func<IPageInspector>? open,
-        VerificationMode mode, VerificationOptions options, Action<int, int>? onRowChecked, int degree)
+        VerificationMode mode, VerificationOptions options, Action<int, int>? onRowChecked, int degree,
+        IReadOnlyCollection<FixedBarcodeApproval> approvals)
     {
         var covering = options.CoveringBackgrounds;
         var pdfPages = main.PageCount;
@@ -111,7 +115,7 @@ public static class CsvVerifier
             job.Store(i, pages.Read(rows[i], bands, job.Formats));
         });
 
-        return job.Classify(Report, rollTexts);
+        return job.Classify(Report, rollTexts, approvals);
     }
 
     /// <summary>
@@ -163,6 +167,7 @@ public static class CsvVerifier
         private readonly IReadOnlyList<int> _rows;
         private readonly int _lanes;
         private HashSet<string> _static = new(StringComparer.Ordinal);
+        private Dictionary<string, Occurrences> _staticSeen = new(StringComparer.Ordinal);
         private HashSet<string> _formats = new(StringComparer.Ordinal);
         private HashSet<int> _realOtherLanes = new();
         private double[] _centres = Array.Empty<double>();
@@ -217,24 +222,74 @@ public static class CsvVerifier
 
         /// <summary>
         /// A barcode value that appears on at least half of the checked rows and never equals a Kolom value of
-        /// its row is static artwork. Needs at least two rows, so a single odd barcode is never excused as static.
+        /// its row is a fixed barcode: left out of the per-lane check (neither wrong nor a misread) and reported
+        /// on its own, blocking until confirmed (see FixedFindings). Needs at least two rows, so a single odd
+        /// barcode is never taken for a fixed one. Runs on the first-pass readings (full page, all symbologies).
         /// </summary>
         public void FindStaticBarcodes()
         {
             if (Readings.Length < 2) return;
-            var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+            var seen = new Dictionary<string, Occurrences>(StringComparer.Ordinal);
             var variable = new HashSet<string>(StringComparer.Ordinal);
             for (var i = 0; i < Readings.Length; i++)
             {
-                foreach (var v in Readings[i].Barcodes.Select(b => Clean(b.Value)).Distinct())
+                foreach (var group in Readings[i].Barcodes.GroupBy(b => Clean(b.Value), StringComparer.Ordinal))
                 {
-                    seen[v] = seen.GetValueOrDefault(v) + 1;
+                    var v = group.Key;
+                    if (!seen.TryGetValue(v, out var o)) seen[v] = o = new Occurrences();
+                    o.Rows++;
+                    foreach (var b in group)
+                    {
+                        o.Formats[b.Format] = o.Formats.GetValueOrDefault(b.Format) + 1;
+                        o.Xs.Add(b.CentreX);
+                    }
                     if (ColumnOf(_rows[i], v) is not null) variable.Add(v);
                 }
             }
-            _static = new HashSet<string>(
-                seen.Where(p => p.Value * 2 >= Readings.Length && !variable.Contains(p.Key)).Select(p => p.Key),
-                StringComparer.Ordinal);
+            _staticSeen = seen.Where(p => p.Value.Rows * 2 >= Readings.Length && !variable.Contains(p.Key))
+                .ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal);
+            _static = new HashSet<string>(_staticSeen.Keys, StringComparer.Ordinal);
+        }
+
+        /// <summary>
+        /// One finding per fixed barcode, by value: its majority symbology, the lanes it was found in (needs the
+        /// lane centres) and the checked rows it was on. Confirmed when an approval has the same symbology and
+        /// value (ordinal); the earliest such approval is named.
+        /// </summary>
+        private List<FixedBarcodeFinding> FixedFindings(IReadOnlyCollection<FixedBarcodeApproval> approvals) =>
+            _staticSeen.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p =>
+            {
+                var (value, o) = (p.Key, p.Value);
+                var symbology = o.Formats.OrderByDescending(f => f.Value).ThenBy(f => f.Key, StringComparer.Ordinal).First().Key;
+                var lanes = o.Xs.Select(LaneAt).Distinct().OrderBy(k => k).ToList();
+                var approval = approvals
+                    .Where(a => string.Equals(a.Symbology, symbology, StringComparison.Ordinal)
+                                && string.Equals(a.Value, value, StringComparison.Ordinal))
+                    .OrderBy(a => a.ConfirmedAt).FirstOrDefault();
+                if (approval is not null)
+                {
+                    var note = $"fixed barcode {symbology} '{value}' confirmed by {approval.ConfirmedBy} on " +
+                               approval.ConfirmedAt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    return new FixedBarcodeFinding(symbology, value, lanes, o.Rows, approval.ConfirmedBy, approval.ConfirmedAt, note);
+                }
+                var how = o.Rows >= Readings.Length ? "every label" : $"{o.Rows} of {Readings.Length} checked labels";
+                return new FixedBarcodeFinding(symbology, value, lanes, o.Rows, null, null,
+                    $"extra barcode found in {LaneList(lanes)}: {symbology} '{value}', same on {how} — is this fixed artwork?");
+            }).ToList();
+
+        // "lane 2", "lanes 1–3" (contiguous, en dash), "lanes 1, 3", "lanes 1–3, 5".
+        private static string LaneList(IReadOnlyList<int> lanes)
+        {
+            if (lanes.Count == 1) return $"lane {lanes[0]}";
+            var parts = new List<string>();
+            for (var a = 0; a < lanes.Count;)
+            {
+                var b = a;
+                while (b + 1 < lanes.Count && lanes[b + 1] == lanes[b] + 1) b++;
+                parts.Add(b > a ? $"{lanes[a]}–{lanes[b]}" : $"{lanes[a]}");
+                a = b + 1;
+            }
+            return "lanes " + string.Join(", ", parts);
         }
 
         public IReadOnlyList<string> StaticBarcodes => _static.OrderBy(v => v, StringComparer.Ordinal).ToList();
@@ -411,7 +466,7 @@ public static class CsvVerifier
 
         public VerificationReport Classify(
             Func<VerificationOutcome, string, int, IReadOnlyList<LaneFinding>?, IReadOnlyList<RowProblem>?, VerificationReport> report,
-            RollTextResult rollTexts)
+            RollTextResult rollTexts, IReadOnlyCollection<FixedBarcodeApproval> approvals)
         {
             var tally = Enumerable.Range(1, _lanes).Select(k => new Tally(k)).ToArray();
             var problems = new List<RowProblem>();
@@ -473,37 +528,58 @@ public static class CsvVerifier
             var examples = problems.OrderBy(p => Blocks(p) ? 0 : 1).ThenBy(p => p.Row).ThenBy(p => p.Lane)
                 .Take(VerificationReport.MaxExamples).ToList();
 
-            VerificationOutcome outcome;
-            string headline;
-            if (blocking.Count > 0)
+            (VerificationOutcome Outcome, string Headline) Decide(IReadOnlyList<string> reasons)
             {
-                outcome = VerificationOutcome.Blocked;
-                headline = "Blocked: " + string.Join("; ", blocking);
+                VerificationOutcome outcome;
+                string headline;
+                if (reasons.Count > 0)
+                {
+                    outcome = VerificationOutcome.Blocked;
+                    headline = "Blocked: " + string.Join("; ", reasons);
+                }
+                else
+                {
+                    var warnings = new List<string>();
+                    var notRead = tally.Sum(t => t.NotRead);
+                    var textNotRead = tally.Sum(t => t.TextNotRead);
+                    if (notRead > 0) warnings.Add(Plural(notRead, "barcode", "barcodes") + " not read");
+                    if (textNotRead > 0) warnings.Add(Plural(textNotRead, "printed number", "printed numbers") + " not found");
+                    if (rollTexts.Warnings.Count > 0)
+                        warnings.Add(Plural(rollTexts.Warnings.Count, "roll text warning", "roll text warnings"));
+                    outcome = warnings.Count > 0 ? VerificationOutcome.PassedWithWarnings : VerificationOutcome.Passed;
+                    headline = warnings.Count > 0
+                        ? $"Passed with warnings: {_rows.Count} rows checked, {string.Join(", ", warnings)}"
+                        : $"Passed: {_rows.Count} rows checked, all barcodes and printed numbers match the CSV";
+                }
+                if (misreads > 0) headline += $" (ignored {Plural(misreads, "misread", "misreads")} in another symbology)";
+                return (outcome, headline);
             }
-            else
-            {
-                var warnings = new List<string>();
-                var notRead = tally.Sum(t => t.NotRead);
-                var textNotRead = tally.Sum(t => t.TextNotRead);
-                if (notRead > 0) warnings.Add(Plural(notRead, "barcode", "barcodes") + " not read");
-                if (textNotRead > 0) warnings.Add(Plural(textNotRead, "printed number", "printed numbers") + " not found");
-                if (rollTexts.Warnings.Count > 0)
-                    warnings.Add(Plural(rollTexts.Warnings.Count, "roll text warning", "roll text warnings"));
-                outcome = warnings.Count > 0 ? VerificationOutcome.PassedWithWarnings : VerificationOutcome.Passed;
-                headline = warnings.Count > 0
-                    ? $"Passed with warnings: {_rows.Count} rows checked, {string.Join(", ", warnings)}"
-                    : $"Passed: {_rows.Count} rows checked, all barcodes and printed numbers match the CSV";
-            }
-            // Blocked headlines carry the ignored counts too: an unlinked placeholder barcode reads as static.
-            if (_static.Count > 0) headline += $" (ignored static barcode {string.Join(", ", StaticBarcodes)})";
-            if (misreads > 0) headline += $" (ignored {Plural(misreads, "misread", "misreads")} in another symbology)";
+
+            // Unconfirmed fixed barcodes block after every other reason. What the job would be once they are
+            // confirmed is kept only when they are its only blocking reason, so confirming them can release it.
+            var fixedBarcodes = FixedFindings(approvals);
+            var unconfirmed = fixedBarcodes.Where(f => f.ConfirmedBy is null).Select(f => f.Message).ToList();
+            var withoutFixed = Decide(blocking);
+            var (outcome, headline) = Decide(blocking.Concat(unconfirmed).ToList());
+            var release = unconfirmed.Count > 0 && blocking.Count == 0;
 
             return report(outcome, headline, _rows.Count, lanes, examples) with
             {
                 StaticBarcodes = StaticBarcodes,
+                FixedBarcodes = fixedBarcodes,
+                Notes = fixedBarcodes.Where(f => f.ConfirmedBy is not null).Select(f => f.Message).ToList(),
+                OutcomeIfFixedConfirmed = release ? withoutFixed.Outcome : null,
+                HeadlineIfFixedConfirmed = release ? withoutFixed.Headline : null,
                 IgnoredMisreads = misreads
             };
         }
+    }
+
+    private sealed class Occurrences
+    {
+        public int Rows;
+        public Dictionary<string, int> Formats { get; } = new(StringComparer.Ordinal);
+        public List<float> Xs { get; } = new();
     }
 
     private sealed class Tally

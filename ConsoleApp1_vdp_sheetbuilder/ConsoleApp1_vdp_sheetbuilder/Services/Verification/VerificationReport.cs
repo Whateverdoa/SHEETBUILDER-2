@@ -13,6 +13,20 @@ public record LaneFinding(
 /// <summary>One problem on one row and lane. Kind: wrong, not-read, text-wrong, text-not-read.</summary>
 public record RowProblem(int Row, int Lane, string Expected, string? Actual, string Kind);
 
+/// <summary>
+/// An operator's confirmation that a barcode with this symbology and value is fixed artwork (matched ordinally on both).
+/// </summary>
+public record FixedBarcodeApproval(string Symbology, string Value, string ConfirmedBy, DateTime ConfirmedAt);
+
+/// <summary>
+/// A non-CSV barcode with the same value on at least half of the checked rows. Symbology is the format most of its
+/// decodes have; Lanes are the lanes it was found in; Rows the checked rows it was on. Unconfirmed it blocks, and
+/// Message asks whether it is fixed artwork; confirmed, ConfirmedBy/At are set and Message is the confirmation note.
+/// </summary>
+public record FixedBarcodeFinding(
+    string Symbology, string Value, IReadOnlyList<int> Lanes, int Rows, string? ConfirmedBy, DateTime? ConfirmedAt,
+    string Message);
+
 public record VerificationReport(
     VerificationOutcome Outcome,
     string Headline,
@@ -25,8 +39,23 @@ public record VerificationReport(
 {
     public const int MaxExamples = 20;
 
-    /// <summary>Barcodes with the same value on every checked row that match no CSV column: ignored as artwork.</summary>
+    /// <summary>Values of all <see cref="FixedBarcodes"/>, confirmed or not (kept for older readers).</summary>
     public IReadOnlyList<string> StaticBarcodes { get; init; } = Array.Empty<string>();
+
+    /// <summary>Non-CSV barcodes with one value on at least half of the checked rows; unconfirmed ones block.</summary>
+    public IReadOnlyList<FixedBarcodeFinding> FixedBarcodes { get; init; } = Array.Empty<FixedBarcodeFinding>();
+
+    /// <summary>Informational notes, such as fixed barcodes confirmed earlier.</summary>
+    public IReadOnlyList<string> Notes { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// The outcome once every unconfirmed fixed barcode is confirmed. Set only when unconfirmed fixed barcodes are
+    /// the only blocking reason; null otherwise (confirming them would not release the job).
+    /// </summary>
+    public VerificationOutcome? OutcomeIfFixedConfirmed { get; init; }
+
+    /// <summary>The headline that goes with <see cref="OutcomeIfFixedConfirmed"/>; null whenever that is null.</summary>
+    public string? HeadlineIfFixedConfirmed { get; init; }
 
     /// <summary>
     /// Decodes ignored as misreads: in a symbology none of this job's CSV-matching barcodes use, with a value that
