@@ -187,6 +187,10 @@ public class DownloadFileTests
             return Task.FromResult(Record?.OutputFileName == outputFileName ? Record : null);
         }
         public Task<bool> OverrideAsync(string jobId, string reason) => Task.FromResult(false);
+        public Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope) =>
+            Task.FromResult<IReadOnlyList<FixedBarcodeApproval>>(Array.Empty<FixedBarcodeApproval>());
+        public Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason) =>
+            Task.FromResult(new ConfirmFixedResult(ConfirmFixedStatus.NotFound, null));
     }
 
     private sealed class StubPdfProcessingService : IPdfProcessingService

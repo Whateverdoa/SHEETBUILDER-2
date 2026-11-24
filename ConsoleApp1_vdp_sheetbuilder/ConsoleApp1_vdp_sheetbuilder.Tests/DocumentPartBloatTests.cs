@@ -107,6 +107,10 @@ public sealed class DocumentPartBloatTests : IDisposable
         public Task<Data.Entities.JobVerificationEntity?> GetByJobAsync(string jobId) => Task.FromResult<Data.Entities.JobVerificationEntity?>(null);
         public Task<Data.Entities.JobVerificationEntity?> GetByOutputFileAsync(string outputFileName) => Task.FromResult<Data.Entities.JobVerificationEntity?>(null);
         public Task<bool> OverrideAsync(string jobId, string reason) => Task.FromResult(false);
+        public Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope) =>
+            Task.FromResult<IReadOnlyList<FixedBarcodeApproval>>(Array.Empty<FixedBarcodeApproval>());
+        public Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason) =>
+            Task.FromResult(new ConfirmFixedResult(ConfirmFixedStatus.NotFound, null));
     }
 
 }

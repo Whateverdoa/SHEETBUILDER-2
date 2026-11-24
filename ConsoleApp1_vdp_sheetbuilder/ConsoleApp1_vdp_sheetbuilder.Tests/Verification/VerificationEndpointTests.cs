@@ -540,5 +540,9 @@ public sealed class VerificationEndpointTests : IDisposable
             throw new InvalidOperationException("database is down");
         public Task<bool> OverrideAsync(string jobId, string reason) =>
             throw new InvalidOperationException("database is down");
+        public Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope) =>
+            throw new InvalidOperationException("database is down");
+        public Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason) =>
+            throw new InvalidOperationException("database is down");
     }
 }

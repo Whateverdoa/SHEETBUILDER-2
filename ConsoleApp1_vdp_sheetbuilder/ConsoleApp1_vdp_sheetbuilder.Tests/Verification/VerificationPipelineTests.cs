@@ -117,6 +117,10 @@ public sealed class VerificationPipelineTests : IDisposable
         public Task<JobVerificationEntity?> GetByJobAsync(string jobId) => Task.FromResult<JobVerificationEntity?>(null);
         public Task<JobVerificationEntity?> GetByOutputFileAsync(string outputFileName) => Task.FromResult<JobVerificationEntity?>(null);
         public Task<bool> OverrideAsync(string jobId, string reason) => Task.FromResult(false);
+        public Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope) =>
+            Task.FromResult<IReadOnlyList<FixedBarcodeApproval>>(Array.Empty<FixedBarcodeApproval>());
+        public Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason) =>
+            Task.FromResult(new ConfirmFixedResult(ConfirmFixedStatus.NotFound, null));
     }
 
     private sealed class WatchingFactory : IPageInspectorFactory
@@ -162,6 +166,10 @@ public sealed class VerificationPipelineTests : IDisposable
         public Task<JobVerificationEntity?> GetByJobAsync(string jobId) => Task.FromResult<JobVerificationEntity?>(null);
         public Task<JobVerificationEntity?> GetByOutputFileAsync(string outputFileName) => Task.FromResult<JobVerificationEntity?>(null);
         public Task<bool> OverrideAsync(string jobId, string reason) => Task.FromResult(false);
+        public Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope) =>
+            Task.FromResult<IReadOnlyList<FixedBarcodeApproval>>(Array.Empty<FixedBarcodeApproval>());
+        public Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason) =>
+            Task.FromResult(new ConfirmFixedResult(ConfirmFixedStatus.NotFound, null));
     }
 
     private sealed class ThrowingInspectors : IPageInspectorFactory

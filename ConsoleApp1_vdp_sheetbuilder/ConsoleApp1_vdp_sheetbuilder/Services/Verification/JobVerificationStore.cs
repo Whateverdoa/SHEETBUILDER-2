@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using ConsoleApp1_vdp_sheetbuilder.Data;
@@ -12,11 +13,18 @@ public interface IJobVerificationStore
     Task<JobVerificationEntity?> GetByJobAsync(string jobId);
     Task<JobVerificationEntity?> GetByOutputFileAsync(string outputFileName);
     Task<bool> OverrideAsync(string jobId, string reason);
+    Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope);
+    Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason);
 }
+
+public enum ConfirmFixedStatus { Released, ConfirmedStillBlocked, NotFound, NotBlocked, AlreadyOverridden, NothingToConfirm, Invalid }
+
+public record ConfirmFixedResult(ConfirmFixedStatus Status, VerificationReport? Report);
 
 public class JobVerificationStore : IJobVerificationStore
 {
     public const int MinOverrideReasonLength = 10;
+    public const int MinConfirmNameLength = 2;
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -74,5 +82,97 @@ public class JobVerificationStore : IJobVerificationStore
                 .SetProperty(v => v.OverrideReason, reason)
                 .SetProperty(v => v.OverrideAt, now));
         return changed == 1;
+    }
+
+    public async Task<IReadOnlyList<FixedBarcodeApproval>> GetApprovalsAsync(string scope) =>
+        await _db.FixedBarcodeConfirmation.AsNoTracking()
+            .Where(c => c.Scope == scope) // column is COLLATE NOCASE: case-insensitive
+            .OrderBy(c => c.ConfirmedAt).ThenBy(c => c.Id)
+            .Select(c => new FixedBarcodeApproval(c.Symbology, c.Value, c.ConfirmedBy, c.ConfirmedAt))
+            .ToListAsync();
+
+    /// <summary>
+    /// Confirms every unconfirmed fixed barcode of a blocked, not overridden job as fixed artwork for the scope, in
+    /// one transaction: one approval row per barcode (an existing approval in the scope is kept, not replaced), the
+    /// report's findings marked confirmed with notes added, and, when the fixed barcodes were the only blocking
+    /// reason, the job released to <see cref="VerificationReport.OutcomeIfFixedConfirmed"/>. The record is updated
+    /// only if it is still exactly the one read (Blocked, not overridden, same report); otherwise everything rolls
+    /// back and the result is NotBlocked.
+    /// </summary>
+    public async Task<ConfirmFixedResult> ConfirmFixedBarcodesAsync(string jobId, string scope, string name, string reason)
+    {
+        name = (name ?? string.Empty).Trim();
+        reason = (reason ?? string.Empty).Trim();
+        scope = (scope ?? string.Empty).Trim();
+        if (name.Length < MinConfirmNameLength || reason.Length < MinOverrideReasonLength || scope.Length == 0)
+            return new ConfirmFixedResult(ConfirmFixedStatus.Invalid, null);
+
+        await using var tx = await _db.Database.BeginTransactionAsync();
+
+        var e = await _db.JobVerification.AsNoTracking().FirstOrDefaultAsync(v => v.JobId == jobId);
+        if (e == null) return new ConfirmFixedResult(ConfirmFixedStatus.NotFound, null);
+        if (e.OverrideAt != null) return new ConfirmFixedResult(ConfirmFixedStatus.AlreadyOverridden, null);
+        if (e.Outcome != nameof(VerificationOutcome.Blocked)) return new ConfirmFixedResult(ConfirmFixedStatus.NotBlocked, null);
+
+        var readJson = e.ReportJson;
+        var report = JsonSerializer.Deserialize<VerificationReport>(readJson, Json)
+                     ?? throw new InvalidOperationException($"verification report of job {jobId} is empty");
+        if (!report.FixedBarcodes.Any(f => f.ConfirmedBy is null))
+            return new ConfirmFixedResult(ConfirmFixedStatus.NothingToConfirm, report);
+
+        var now = DateTime.UtcNow;
+        foreach (var f in report.FixedBarcodes.Where(f => f.ConfirmedBy is null))
+        {
+            await _db.Database.ExecuteSqlInterpolatedAsync($@"
+INSERT OR IGNORE INTO ""FixedBarcodeConfirmation""
+    (""Scope"", ""Symbology"", ""Value"", ""ConfirmedBy"", ""Reason"", ""JobId"", ""CsvPath"", ""ConfirmedAt"")
+VALUES ({scope}, {f.Symbology}, {f.Value}, {name}, {reason}, {jobId}, {e.CsvPath}, {now})");
+        }
+
+        // Name whoever confirmed each barcode first in this scope (this confirmation or an earlier one).
+        var approvals = await GetApprovalsAsync(scope);
+        var notes = report.Notes.ToList();
+        var findings = report.FixedBarcodes.Select(f =>
+        {
+            if (f.ConfirmedBy is not null) return f;
+            var approval = approvals.FirstOrDefault(a => string.Equals(a.Symbology, f.Symbology, StringComparison.Ordinal)
+                                                         && string.Equals(a.Value, f.Value, StringComparison.Ordinal))
+                           ?? throw new InvalidOperationException(
+                               $"fixed barcode {f.Symbology} '{f.Value}' has no confirmation in scope {scope} after storing it");
+            var note = $"fixed barcode {f.Symbology} '{f.Value}' confirmed by {approval.ConfirmedBy} on " +
+                       approval.ConfirmedAt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (!notes.Contains(note)) notes.Add(note);
+            return f with { ConfirmedBy = approval.ConfirmedBy, ConfirmedAt = approval.ConfirmedAt, Message = note };
+        }).ToList();
+
+        // Released only when the fixed barcodes were the only blocking reason. The note stays in Notes; the
+        // headline is exactly the one the job would have had with the approvals already in place.
+        var release = report.OutcomeIfFixedConfirmed is not null && report.HeadlineIfFixedConfirmed is not null;
+        var updated = report with
+        {
+            Outcome = release ? report.OutcomeIfFixedConfirmed!.Value : report.Outcome,
+            Headline = release ? report.HeadlineIfFixedConfirmed! : report.Headline,
+            FixedBarcodes = findings,
+            Notes = notes,
+            OutcomeIfFixedConfirmed = null,
+            HeadlineIfFixedConfirmed = null,
+        };
+        var updatedJson = JsonSerializer.Serialize(updated, Json);
+        var updatedOutcome = updated.Outcome.ToString();
+
+        var changed = await _db.JobVerification
+            .Where(v => v.JobId == jobId && v.Outcome == nameof(VerificationOutcome.Blocked) && v.OverrideAt == null
+                        && v.ReportJson == readJson)
+            .ExecuteUpdateAsync(set => set
+                .SetProperty(v => v.Outcome, updatedOutcome)
+                .SetProperty(v => v.ReportJson, updatedJson));
+        if (changed != 1)
+        {
+            await tx.RollbackAsync();
+            return new ConfirmFixedResult(ConfirmFixedStatus.NotBlocked, null);
+        }
+
+        await tx.CommitAsync();
+        return new ConfirmFixedResult(release ? ConfirmFixedStatus.Released : ConfirmFixedStatus.ConfirmedStillBlocked, updated);
     }
 }

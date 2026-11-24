@@ -14,6 +14,7 @@ public class SheetBuilderDbContext : DbContext
     public DbSet<CleanupHistoryEntity> CleanupHistory { get; set; }
     public DbSet<DailyStatsEntity> DailyStats { get; set; }
     public DbSet<JobVerificationEntity> JobVerification { get; set; }
+    public DbSet<FixedBarcodeConfirmationEntity> FixedBarcodeConfirmation { get; set; }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -45,6 +46,16 @@ public class SheetBuilderDbContext : DbContext
 
         modelBuilder.Entity<JobVerificationEntity>()
             .HasIndex(v => v.OutputFileName);
+
+        // FixedBarcodeConfirmation (keep in sync with the raw DDL in DatabaseInitializer)
+        modelBuilder.Entity<FixedBarcodeConfirmationEntity>()
+            .Property(c => c.Scope)
+            .UseCollation("NOCASE");
+
+        modelBuilder.Entity<FixedBarcodeConfirmationEntity>()
+            .HasIndex(c => new { c.Scope, c.Symbology, c.Value })
+            .IsUnique()
+            .HasDatabaseName("IX_FixedBarcodeConfirmation_Scope_Symbology_Value");
 
         // CleanupHistory indexes
         modelBuilder.Entity<CleanupHistoryEntity>()

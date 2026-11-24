@@ -25,6 +25,19 @@ CREATE TABLE IF NOT EXISTS ""JobVerification"" (
     ""CreatedAt"" TEXT NOT NULL
 )";
 
+    private const string FixedBarcodeConfirmationDdl = @"
+CREATE TABLE IF NOT EXISTS ""FixedBarcodeConfirmation"" (
+    ""Id"" INTEGER NOT NULL CONSTRAINT ""PK_FixedBarcodeConfirmation"" PRIMARY KEY AUTOINCREMENT,
+    ""Scope"" TEXT NOT NULL COLLATE NOCASE,
+    ""Symbology"" TEXT NOT NULL,
+    ""Value"" TEXT NOT NULL,
+    ""ConfirmedBy"" TEXT NOT NULL,
+    ""Reason"" TEXT NOT NULL,
+    ""JobId"" TEXT NOT NULL,
+    ""CsvPath"" TEXT NULL,
+    ""ConfirmedAt"" TEXT NOT NULL
+)";
+
     public static async Task InitializeAsync(IServiceProvider serviceProvider)
     {
         using var scope = serviceProvider.CreateScope();
@@ -58,6 +71,12 @@ CREATE TABLE IF NOT EXISTS ""JobVerification"" (
                 "CREATE UNIQUE INDEX IF NOT EXISTS \"IX_JobVerification_JobId\" ON \"JobVerification\" (\"JobId\")");
             await db.Database.ExecuteSqlRawAsync(
                 "CREATE INDEX IF NOT EXISTS \"IX_JobVerification_OutputFileName\" ON \"JobVerification\" (\"OutputFileName\")");
+
+            // Likewise FixedBarcodeConfirmation (FixedBarcodeConfirmationEntity); Scope compares case-insensitively.
+            await db.Database.ExecuteSqlRawAsync(FixedBarcodeConfirmationDdl);
+            await db.Database.ExecuteSqlRawAsync(
+                "CREATE UNIQUE INDEX IF NOT EXISTS \"IX_FixedBarcodeConfirmation_Scope_Symbology_Value\" " +
+                "ON \"FixedBarcodeConfirmation\" (\"Scope\", \"Symbology\", \"Value\")");
             logger.LogInformation("Database initialized successfully");
         }
         catch (Exception ex)
