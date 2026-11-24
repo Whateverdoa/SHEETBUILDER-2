@@ -221,14 +221,15 @@ public static class CsvVerifier
         }
 
         /// <summary>
-        /// A barcode value that appears on at least half of the checked rows and never equals a Kolom value of
-        /// its row is a fixed barcode: left out of the per-lane check (neither wrong nor a misread) and reported
-        /// on its own, blocking until confirmed (see FixedFindings). Needs at least two rows, so a single odd
-        /// barcode is never taken for a fixed one. Runs on the first-pass readings (full page, all symbologies).
+        /// A barcode value that appears on at least two and at least half of the checked rows and never equals a
+        /// Kolom value of its row is a fixed barcode: left out of the per-lane check (neither wrong nor a misread)
+        /// and reported on its own, blocking until confirmed (see FixedFindings). The two-row minimum means a
+        /// single odd barcode is never taken for a fixed one, also on a job with only two checked rows (it stays
+        /// in the lane check as wrong). Runs on the first-pass readings (full page, all symbologies).
         /// </summary>
         public void FindStaticBarcodes()
         {
-            if (Readings.Length < 2) return;
+            if (Readings.Length < 2) return; // no value can be on two rows
             var seen = new Dictionary<string, Occurrences>(StringComparer.Ordinal);
             var variable = new HashSet<string>(StringComparer.Ordinal);
             for (var i = 0; i < Readings.Length; i++)
@@ -246,7 +247,7 @@ public static class CsvVerifier
                     if (ColumnOf(_rows[i], v) is not null) variable.Add(v);
                 }
             }
-            _staticSeen = seen.Where(p => p.Value.Rows * 2 >= Readings.Length && !variable.Contains(p.Key))
+            _staticSeen = seen.Where(p => p.Value.Rows >= 2 && p.Value.Rows * 2 >= Readings.Length && !variable.Contains(p.Key))
                 .ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal);
             _static = new HashSet<string>(_staticSeen.Keys, StringComparer.Ordinal);
         }

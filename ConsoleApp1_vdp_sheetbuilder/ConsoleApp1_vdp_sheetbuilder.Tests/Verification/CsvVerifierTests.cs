@@ -792,6 +792,41 @@ public class CsvVerifierTests
         Assert.Empty(report.Examples);
     }
 
+    // Two label rows without roll structure: the fallback checks both. A non-CSV value on one of them is an odd
+    // barcode, not a fixed one, and must stay in the lane check (it cannot be confirmed away).
+    [Fact]
+    public void TwoRows_OddBarcodeOnOneRow_IsWrong_NotFixed()
+    {
+        var csv = Csv(2, 3);
+        var pages = WithFixed(2, p => p == 1, new[] { 2 });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(2, report.RowsChecked);
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal(1, report.Lanes[1].Wrong);
+        Assert.Contains(report.Examples, e => e.Row == 1 && e.Lane == 2 && e.Kind == "wrong" && e.Actual == Fixed);
+        Assert.Empty(report.FixedBarcodes);
+        Assert.Empty(report.StaticBarcodes);
+        Assert.Null(report.OutcomeIfFixedConfirmed);
+        Assert.Null(report.HeadlineIfFixedConfirmed);
+    }
+
+    [Fact]
+    public void TwoRows_SameExtraBarcodeOnBoth_IsFixed()
+    {
+        var csv = Csv(2, 3);
+        var pages = WithFixed(2, _ => true, new[] { 2 });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        var finding = Assert.Single(report.FixedBarcodes);
+        Assert.Equal(2, finding.Rows);
+        Assert.Equal(0, report.Lanes[1].Wrong);
+        Assert.Equal(VerificationOutcome.Passed, report.OutcomeIfFixedConfirmed);
+    }
+
     [Fact]
     public void FixedBarcode_OnSomeRows_SaysHowMany()
     {
