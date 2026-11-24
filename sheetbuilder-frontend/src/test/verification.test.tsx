@@ -481,16 +481,98 @@ describe('Fixed barcode confirmation', () => {
     expect(screen.getByPlaceholderText('Reason and your name')).toBeInTheDocument()
   })
 
-  it('treats 409 "This job is not blocked." as released', async () => {
+  it('on 409 not-blocked refreshes the job and unlocks it from the stored report', async () => {
     const user = userEvent.setup()
-    vi.spyOn(apiClient, 'confirmFixedBarcodes').mockRejectedValue(new ApiError('This job is not blocked.', 409))
+    vi.spyOn(apiClient, 'confirmFixedBarcodes').mockRejectedValue(
+      new ApiError('This job is not blocked.', 409, undefined, { message: 'This job is not blocked.', code: 'not-blocked' })
+    )
+    const refresh = vi.spyOn(apiClient, 'getJobResult').mockResolvedValue(
+      response({
+        jobId: 'job-1',
+        downloadLocked: false,
+        downloadUrl: '/api/pdf/jobs/job-1/download',
+        verification: report({ outcome: 'Passed', headline: 'Released elsewhere' }),
+      })
+    )
     vi.spyOn(apiClient, 'downloadFile').mockResolvedValue()
     renderWithClient(<ProcessingResults results={[fixedBlocked()]} />)
     await fillForm(user)
     await user.click(screen.getByRole('button', { name: 'This is fixed artwork' }))
 
+    expect(refresh).toHaveBeenCalledWith('job-1')
     await waitFor(() => expect(screen.getByRole('button', { name: /^download$/i })).toBeEnabled())
+    expect(screen.getByTestId('verification-panel')).toHaveAttribute('data-outcome', 'Passed')
+    expect(screen.getByText('Released elsewhere')).toBeInTheDocument()
     expect(screen.queryByText('This job is not blocked.')).not.toBeInTheDocument()
+  })
+
+  it('on 409 nothing-to-confirm shows the stored report and stays locked', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'confirmFixedBarcodes').mockRejectedValue(
+      new ApiError('This job has no unconfirmed fixed barcode.', 409, undefined, { code: 'nothing-to-confirm' })
+    )
+    vi.spyOn(apiClient, 'getJobResult').mockResolvedValue(
+      response({
+        jobId: 'job-1',
+        downloadLocked: true,
+        downloadUrl: undefined,
+        verification: report({
+          outcome: 'Blocked', headline: 'Blocked: lane 2 wrong',
+          fixedBarcodes: [finding({ confirmedBy: 'Anna', confirmedAt: '2026-11-24', message: "fixed barcode CODE_128 'ORD5001' confirmed by Anna on 2026-11-24" })],
+        }),
+      })
+    )
+    renderWithClient(<ProcessingResults results={[fixedBlocked()]} />)
+    await fillForm(user)
+    await user.click(screen.getByRole('button', { name: 'This is fixed artwork' }))
+
+    expect(await screen.findByText(/confirmed by Anna/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'This is fixed artwork' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeDisabled()
+  })
+
+  it('does not match on the 409 message: a 409 without a known code is shown as an error', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'confirmFixedBarcodes').mockRejectedValue(new ApiError('This job is not blocked.', 409))
+    const refresh = vi.spyOn(apiClient, 'getJobResult')
+    renderWithClient(<ProcessingResults results={[fixedBlocked()]} />)
+    await fillForm(user)
+    await user.click(screen.getByRole('button', { name: 'This is fixed artwork' }))
+
+    expect(await screen.findByText('This job is not blocked.')).toBeInTheDocument()
+    expect(refresh).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'This is fixed artwork' })).toBeEnabled()
+  })
+
+  it('shows an error and re-enables the form when the refresh after a 409 fails', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'confirmFixedBarcodes').mockRejectedValue(
+      new ApiError('This job is not blocked.', 409, undefined, { code: 'not-blocked' })
+    )
+    vi.spyOn(apiClient, 'getJobResult').mockRejectedValue(new ApiError('Job not found', 404))
+    renderWithClient(<ProcessingResults results={[fixedBlocked()]} />)
+    await fillForm(user)
+    await user.click(screen.getByRole('button', { name: 'This is fixed artwork' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/reload/i)
+    expect(screen.getByRole('button', { name: 'This is fixed artwork' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeDisabled()
+  })
+
+  it('says one confirmation covers every listed extra barcode, and lists them', () => {
+    renderWithClient(
+      <FixedBarcodeConfirmForm
+        jobId="job-1"
+        barcodes={[finding(), finding({ symbology: 'QR_CODE', value: 'LOGO' })]}
+        onConfirmed={vi.fn()}
+      />
+    )
+    expect(screen.getByText(/confirms all extra barcodes listed below as fixed artwork/i)).toBeInTheDocument()
+    const list = screen.getByTestId('confirm-fixed-list')
+    expect(within(list).getByText("CODE_128 'ORD5001'")).toBeInTheDocument()
+    expect(within(list).getByText("QR_CODE 'LOGO'")).toBeInTheDocument()
+    expect(screen.queryByText(/is the extra barcode/i)).not.toBeInTheDocument()
   })
 
   it('shows other errors', async () => {

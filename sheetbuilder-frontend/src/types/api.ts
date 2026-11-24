@@ -89,7 +89,7 @@ export interface ConfirmFixedResponse {
   released: boolean
   downloadLocked: boolean
   downloadUrl: string | null
-  verification: VerificationReport
+  verification?: VerificationReport
 }
 
 export interface PdfProcessingResponse {

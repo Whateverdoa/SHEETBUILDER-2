@@ -3,7 +3,13 @@ import { AlertTriangle, CircleSlash, ShieldAlert, ShieldCheck } from 'lucide-rea
 import { Button } from '../ui'
 import { apiClient } from '../../services'
 import { ApiError } from '../../services/api-client'
-import type { ConfirmFixedResponse, VerificationOutcome, VerificationReport } from '../../types'
+import type {
+  ConfirmFixedResponse,
+  FixedBarcodeFinding,
+  PdfProcessingResponse,
+  VerificationOutcome,
+  VerificationReport,
+} from '../../types'
 import { cn } from '../../utils'
 
 const MAX_EXAMPLES = 20
@@ -273,11 +279,24 @@ export const MIN_CONFIRM_NAME = 2
 
 interface FixedBarcodeConfirmFormProps {
   jobId?: string
+  /** The unconfirmed extra barcodes; one confirmation covers all of them. */
+  barcodes?: FixedBarcodeFinding[]
   onConfirmed: (result: ConfirmFixedResponse) => void
+  /** The job changed under the operator (409): its current result, read back from the server. */
+  onRefreshed?: (result: PdfProcessingResponse) => void
+}
+
+/** 409 codes meaning the job is no longer what the form was shown for: refresh it instead of showing an error. */
+const STALE_JOB_CODES = new Set(['not-blocked', 'already-overridden', 'nothing-to-confirm'])
+
+const conflictCode = (err: unknown): string | undefined => {
+  if (!(err instanceof ApiError) || err.status !== 409) return undefined
+  const body = err.body
+  return body && typeof body === 'object' && 'code' in body && typeof body.code === 'string' ? body.code : undefined
 }
 
 /** "This is fixed artwork" for a blocked job with extra barcodes: needs a name and a reason, stored per customer/format. */
-export function FixedBarcodeConfirmForm({ jobId, onConfirmed }: FixedBarcodeConfirmFormProps) {
+export function FixedBarcodeConfirmForm({ jobId, barcodes = [], onConfirmed, onRefreshed }: FixedBarcodeConfirmFormProps) {
   const [name, setName] = useState('')
   const [reason, setReason] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -296,20 +315,24 @@ export function FixedBarcodeConfirmForm({ jobId, onConfirmed }: FixedBarcodeConf
     try {
       onConfirmed(await apiClient.confirmFixedBarcodes(jobId, trimmedName, trimmedReason))
     } catch (err) {
-      setSubmitting(false)
-      // The job was already released (the server's status can lag behind): treat it as confirmed, not as an error.
-      if (err instanceof ApiError && err.status === 409 && err.message === 'This job is not blocked.') {
-        // No fresh report comes back in this case; the caller keeps the one it has.
-        onConfirmed({
-          success: true,
-          released: true,
-          downloadLocked: false,
-          downloadUrl: null,
-          verification: undefined as unknown as VerificationReport,
-        })
+      const code = conflictCode(err)
+      if (code && STALE_JOB_CODES.has(code)) {
+        // Released, overridden or confirmed elsewhere: show what the server now has for this job.
+        try {
+          const current = await apiClient.getJobResult(jobId)
+          if (current) {
+            onRefreshed?.(current)
+            return
+          }
+        } catch {
+          // fall through to the error below
+        }
+        setError('This job was changed elsewhere and could not be reloaded; reload the page.')
         return
       }
       setError(err instanceof Error && err.message ? err.message : 'The confirmation could not be saved.')
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -318,8 +341,16 @@ export function FixedBarcodeConfirmForm({ jobId, onConfirmed }: FixedBarcodeConf
   return (
     <form onSubmit={handleSubmit} className="mt-3 space-y-2">
       <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
-        Is the extra barcode fixed artwork on every label?
+        Are these extra barcodes fixed artwork on every label? Submitting confirms all extra barcodes listed below as
+        fixed artwork.
       </p>
+      {barcodes.length > 0 && (
+        <ul className="list-disc pl-5 text-xs font-mono text-slate-700 dark:text-slate-300" data-testid="confirm-fixed-list">
+          {barcodes.map((finding, i) => (
+            <li key={i}>{`${finding.symbology} '${finding.value}'`}</li>
+          ))}
+        </ul>
+      )}
       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300" htmlFor={`confirm-name-${jobId}`}>
         Name
       </label>

@@ -16,16 +16,20 @@ import type {
 export class ApiError extends Error {
   public status?: number
   public response?: Response
-  
+  /** The parsed JSON error body, when the server sent one (e.g. a 409's machine-readable `code`). */
+  public body?: unknown
+
   constructor(
     message: string,
     status?: number,
-    response?: Response
+    response?: Response,
+    body?: unknown
   ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.response = response
+    this.body = body
   }
 }
 
@@ -49,7 +53,7 @@ interface PersistedJob {
 
 type ProgressHandler = (progress: UploadProgress | ChunkProgress) => void
 
-type ErrorResponseBody = { message?: string; title?: string }
+type ErrorResponseBody = { message?: string; title?: string; code?: string }
 
 const ONE_HOUR_MS = 60 * 60 * 1000
 
@@ -72,15 +76,16 @@ export class ApiClient {
   private async handleResponse<T>(response: Response): Promise<T> {
     if (!response.ok) {
       let errorMessage = `HTTP error! status: ${response.status}`
+      let errorBody: ErrorResponseBody | undefined
 
       try {
-        const errorData = await response.json() as ErrorResponseBody
-        errorMessage = errorData.message || errorData.title || errorMessage
+        errorBody = await response.json() as ErrorResponseBody
+        errorMessage = errorBody.message || errorBody.title || errorMessage
       } catch {
         errorMessage = response.statusText || errorMessage
       }
 
-      throw new ApiError(errorMessage, response.status, response)
+      throw new ApiError(errorMessage, response.status, response, errorBody)
     }
 
     const contentType = response.headers.get('content-type')
@@ -189,6 +194,15 @@ export class ApiClient {
       `/api/verification/${encodeURIComponent(jobId)}/override`,
       { reason }
     )
+  }
+
+  /**
+   * The job's current result from the server: after an override or a fixed-barcode confirmation it carries the
+   * stored report and lock state. Null when the job has no result (yet).
+   */
+  async getJobResult(jobId: string): Promise<PdfProcessingResponse | null> {
+    const status = await this.getJobStatus(jobId)
+    return status.result ?? null
   }
 
   /** Confirms the extra barcodes of a blocked job as fixed artwork (name >= 2, reason >= 10 trimmed characters). */

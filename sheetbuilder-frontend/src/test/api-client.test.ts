@@ -398,6 +398,29 @@ describe('ApiClient Upload', () => {
       expect(result.released).toBe(false)
     })
 
+    it('confirmFixedBarcodes rejects on 409 with the response body (code) on the error', async () => {
+      vi.spyOn(global, 'fetch').mockResolvedValue(
+        jsonResponse({ message: 'This job is not blocked.', code: 'not-blocked' }, 409)
+      )
+
+      await expect(apiClient.confirmFixedBarcodes('job-1', 'Mike', 'Logo barcode on every label')).rejects.toMatchObject({
+        status: 409,
+        message: 'This job is not blocked.',
+        body: { code: 'not-blocked' },
+      })
+    })
+
+    it('getJobResult returns the result of the job status', async () => {
+      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(
+        jsonResponse({ success: true, jobId: 'job-1', stage: 'Completed', startTime: 'x', result: blockedResult })
+      )
+
+      const result = await apiClient.getJobResult('job-1')
+
+      expect((fetchSpy.mock.calls[0] as [string])[0]).toBe('http://localhost:5000/api/pdf/status/job-1')
+      expect(result).toEqual(blockedResult)
+    })
+
     it('overrideVerification rejects with the backend message on 409', async () => {
       vi.spyOn(global, 'fetch').mockResolvedValue(
         jsonResponse({ message: 'This job has already been overridden.' }, 409)

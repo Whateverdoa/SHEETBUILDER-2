@@ -45,7 +45,8 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
 
   const handleDownload = () => startDownload(locked ? null : downloadUrl)
 
-  const hasUnconfirmedFixed = (report?.fixedBarcodes ?? []).some(f => !f.confirmedBy)
+  const unconfirmedFixed = (report?.fixedBarcodes ?? []).filter(f => !f.confirmedBy)
+  const hasUnconfirmedFixed = unconfirmedFixed.length > 0
 
   const handleConfirmed = (confirmed: ConfirmFixedResponse) => {
     if (confirmed.verification) setReport(confirmed.verification)
@@ -53,6 +54,16 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
     const url = confirmed.downloadUrl ?? result.downloadUrl ?? `/api/pdf/jobs/${result.jobId}/download`
     setUnlockedUrl(url)
     toast.success('Fixed barcode confirmed: download unlocked')
+    startDownload(url)
+  }
+
+  // The job changed elsewhere (released, overridden or confirmed): take the server's current report and lock.
+  const handleRefreshed = (current: PdfProcessingResponse) => {
+    if (current.verification) setReport(current.verification)
+    if (current.downloadLocked !== false) return
+    const url = current.downloadUrl ?? result.downloadUrl ?? `/api/pdf/jobs/${result.jobId}/download`
+    setUnlockedUrl(url)
+    toast.success('Download unlocked')
     startDownload(url)
   }
 
@@ -119,7 +130,12 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
 
                   <VerificationPanel verification={report} />
                   {blocked && hasUnconfirmedFixed && (
-                    <FixedBarcodeConfirmForm jobId={result.jobId} onConfirmed={handleConfirmed} />
+                    <FixedBarcodeConfirmForm
+                      jobId={result.jobId}
+                      barcodes={unconfirmedFixed}
+                      onConfirmed={handleConfirmed}
+                      onRefreshed={handleRefreshed}
+                    />
                   )}
                   {blocked && <OverrideForm jobId={result.jobId} onOverridden={handleOverridden} />}
                 </div>
