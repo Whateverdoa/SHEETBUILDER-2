@@ -294,6 +294,146 @@ public class RollTextCheckTests
         Assert.Equal(new[] { "CSV has no roll texts — roll texts not checked" }, result.Warnings);
     }
 
+    // Fix round 2: a short first or last roll introduced by a parseable text is a roll, not a strip.
+    // Rows: 1 S; lead-in 2-6; header 7-10; roll 1 11-50; block 51-53; roll 2 54-93; block 94-96;
+    // roll 3 (12 labels) 97-108; trailer 109-111 naming rolls 1 and 3; optional run-out 112-117.
+    private static LaneSpec ShortLastRoll(string intro3, bool runOut = false)
+    {
+        const string r1 = "Rol 01 | 1 - 40 | 40 etiketten", r3 = "Rol 03 | 81 - 92 | 12 etiketten";
+        var lane = new LaneSpec()
+            .Stans(1)
+            .Labels(1, 5)
+            .Stans(4, new() { [0] = r1, [1] = r3, [3] = r1 })
+            .Labels(1, 40)
+            .Stans(3, new() { [2] = "Rol 02 | 41 - 80 | 40 etiketten" })
+            .Labels(41, 80)
+            .Stans(3, new() { [2] = intro3 })
+            .Labels(81, 92)
+            .Stans(3, new() { [1] = r1, [2] = r3 });
+        return runOut ? lane.Labels(87, 92) : lane;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShortLastRoll_IntroducedCorrectly_NoProblemsNoWarnings(bool runOut)
+    {
+        var csv = Build(ShortLastRoll("Rol 03 | 81 - 92 | 12 etiketten", runOut));
+        var structure = RollStructure.Analyse(csv, Covering);
+        var roll3 = structure.Rolls(1).Single(r => r.FirstRow == 97);
+        Assert.False(roll3.IsStrip);
+        Assert.Equal(3, roll3.Number);
+
+        var result = RollTextCheck.Check(csv, structure);
+
+        Assert.Empty(result.Problems);
+        Assert.Empty(result.Warnings);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShortLastRoll_WrongRange_Blocks(bool runOut)
+    {
+        var result = Check(Build(ShortLastRoll("Rol 03 | 81 - 120 | 40 etiketten", runOut)));
+
+        Assert.Equal(new[] { "lane 1 roll 3: roll text says 81 - 120, CSV roll runs 81 - 92" }, result.Problems);
+        Assert.Empty(result.Warnings);
+    }
+
+    // Rows: block 1-2 (text on 2); roll 1 (12 labels) 3-14; block 15-17; roll 2 18-57; block 58-60; roll 3 61-100.
+    private static LaneSpec ShortFirstRoll(string intro1) => new LaneSpec()
+        .Stans(2, new() { [1] = intro1 })
+        .Labels(1, 12)
+        .Stans(3, new() { [2] = "Rol 02 | 13 - 52 | 40 etiketten" })
+        .Labels(13, 52)
+        .Stans(3, new() { [2] = "Rol 03 | 53 - 92 | 40 etiketten" })
+        .Labels(53, 92);
+
+    [Fact]
+    public void ShortFirstRoll_IntroducedCorrectly_NoProblemsNoWarnings()
+    {
+        var csv = Build(ShortFirstRoll("Rol 01 | 1 - 12 | 12 etiketten"));
+        var structure = RollStructure.Analyse(csv, Covering);
+        Assert.Equal(new[] { 1, 2, 3 }, structure.Rolls(1).Select(r => r.Number));
+
+        var result = RollTextCheck.Check(csv, structure);
+
+        Assert.Empty(result.Problems);
+        Assert.Empty(result.Warnings);
+    }
+
+    [Fact]
+    public void ShortFirstRoll_WrongRange_Blocks()
+    {
+        var result = Check(Build(ShortFirstRoll("Rol 01 | 1 - 40 | 40 etiketten")));
+
+        Assert.Equal(new[] { "lane 1 roll 1: roll text says 1 - 40, CSV roll runs 1 - 12" }, result.Problems);
+    }
+
+    [Fact]
+    public void ShortRunOutWithoutText_IsStillAStripByLength()
+    {
+        // No trailer text before the run-out: the size rule remains the fallback.
+        var lane = new LaneSpec().Stans(1, new() { [0] = Roll1 }).Labels(1001, 1020)
+            .Stans(2, new() { [1] = Roll2 }).Labels(1021, 1040).Stans(2).Labels(1035, 1040);
+
+        var result = Check(Build(lane));
+
+        Assert.Empty(result.Problems);
+        Assert.Empty(result.Warnings);
+    }
+
+    // Fix round 2, minor (a): roll-like texts without any range warn once per lane.
+    private static LaneSpec WithTexts(int b, string text) => new LaneSpec()
+        .Stans(1, new() { [0] = text }).Labels(b + 1, b + 20)
+        .Stans(2, new() { [1] = text }).Labels(b + 21, b + 40);
+
+    [Fact]
+    public void LaneWithRollLikeTextsWithoutRange_WarnsOncePerLane()
+    {
+        var lane1 = new LaneSpec()
+            .Stans(1, new() { [0] = "Rol 01 | 1001 - 1020 | 20 etiketten" }).Labels(1001, 1020)
+            .Stans(2, new() { [1] = "Rol 02 | 1021 - 1040 | 20 etiketten" }).Labels(1021, 1040);
+
+        var result = Check(Build(lane1, WithTexts(2000, "Rol 01 | 2001 2020 | 20 etiketten")));
+
+        Assert.Empty(result.Problems);
+        Assert.Equal(new[] { "lane 2: roll texts have no number range" }, result.Warnings);
+    }
+
+    [Fact]
+    public void AllLanesRollLikeTextsWithoutRange_WarnPerLane_NotNoRollTexts()
+    {
+        var result = Check(Build(WithTexts(1000, "Rulle 01 / 20 etiketter"), WithTexts(2000, "Rol 02 / 20 etiketten")));
+
+        Assert.Equal(new[] { "lane 1: roll texts have no number range", "lane 2: roll texts have no number range" },
+            result.Warnings);
+    }
+
+    [Fact]
+    public void LaneWithOtherTextsWithoutRange_Silent()
+    {
+        var result = Check(Build(RealPattern(), new LaneSpec()
+            .Stans(1, new() { [0] = "proef" }).Labels(2001, 2005).Stans(6, new() { [2] = "zie order" }).Labels(2001, 2020)
+            .Stans(4).Labels(2021, 2040).Stans(4).Labels(2035, 2040)));
+
+        Assert.Empty(result.Warnings);
+    }
+
+    [Fact]
+    public void FillerOnlyLane_Silent()
+    {
+        const string filler = "Rol 73 | LEGE ROL (opvulrol) | 20 etiketten";
+        var lane2 = new LaneSpec().Stans(1).Labels(2001, 2005).Stans(6).Labels(2001, 2020).Stans(4).Labels(2021, 2040)
+            .Stans(10, new() { [6] = filler, [7] = filler });
+
+        var result = Check(Build(RealPattern(), lane2));
+
+        Assert.Empty(result.Warnings);
+        Assert.Empty(result.Problems);
+    }
+
     [Fact]
     public void NoRollStructure_NothingChecked()
     {

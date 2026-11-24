@@ -64,11 +64,25 @@ public sealed class RollStructure
             }
 
             var longest = runs.Count == 0 ? 0 : runs.Max(r => r.Last - r.First + 1);
+            // A first or last run is a strip when it looks like a lead-in or run-out, or, as a fallback for runs
+            // that no roll text introduces, when it is shorter than half the lane's longest run. A short run that a
+            // roll text introduces (a partial last roll) is a roll and gets its roll text checked.
             bool IsStrip(int i) =>
                 runs.Count >= 2 && (i == 0 || i == runs.Count - 1) &&
-                ((runs[i].Last - runs[i].First + 1) * 2 < longest ||
+                (((runs[i].Last - runs[i].First + 1) * 2 < longest && !IsIntroduced(i)) ||
                  (i == 0 && IsLeadIn(csv, lane, runs, laneBlocks)) ||
                  (i == runs.Count - 1 && IsRunOut(csv, lane, runs, laneBlocks)));
+
+            // First run: any text before it introduces it. Last run: only a parseable range does (a trailer
+            // without ranges is no introduction).
+            bool IsIntroduced(int i)
+            {
+                var before = laneBlocks.FirstOrDefault(b => b.LastRow == runs[i].First - 1);
+                if (before is null) return false;
+                return i == 0
+                    ? before.Texts.Count > 0
+                    : before.Texts.Any(t => RollTextCheck.ParseRange(t.Text) is not null);
+            }
 
             var laneRolls = new List<ProductionRoll>();
             var number = 0;

@@ -150,4 +150,31 @@ public class RollStructureTests
 
         Assert.Equal(new[] { true, false, false }, rolls.Select(r => r.IsStrip));
     }
+
+    [Fact]
+    public void Analyse_ShortFirstAndLastRunsIntroducedByRangeTexts_AreRolls()
+    {
+        // block 1 (text), 12-row roll, block, 40-row roll, block (text), 12-row roll: no strips.
+        var lane = "S" + Rep('L', 12) + "SS" + Rep('L', 40) + "SS" + Rep('L', 12);
+        var texts = new Dictionary<(int, int), string>
+        {
+            // Any parseable range introduces a run here (whether it is right is RollTextCheck's business).
+            [(1, 1)] = "Rol 1 | 2 - 13", [(1, 15)] = "Rol 2 | 16 - 55", [(1, 57)] = "Rol 3 | 58 - 69"
+        };
+        var rolls = RollStructure.Analyse(Lanes(new[] { lane }, texts), Covering).Rolls(1);
+
+        Assert.Equal(new[] { false, false, false }, rolls.Select(r => r.IsStrip));
+        Assert.Equal(new[] { 1, 2, 3 }, rolls.Select(r => r.Number));
+    }
+
+    [Fact]
+    public void Analyse_ShortFirstRunAfterUnparsableText_IsARoll()
+    {
+        // First run: only "no block or no text before" falls back to the size rule.
+        var lane = "S" + Rep('L', 12) + "SS" + Rep('L', 40);
+        var texts = new Dictionary<(int, int), string> { [(1, 1)] = "Rol 1 | ? | 12 etiketten" };
+        var rolls = RollStructure.Analyse(Lanes(new[] { lane }, texts), Covering).Rolls(1);
+
+        Assert.False(rolls[0].IsStrip);
+    }
 }

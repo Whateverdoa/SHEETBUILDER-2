@@ -16,24 +16,34 @@ public sealed record RollTextResult(IReadOnlyList<string> Problems, IReadOnlyLis
 /// R3: every other parseable text in the lane must name some run of the lane (first and last Kolom_k), else
 /// Blocked; texts identical to a text R1 evaluated in the lane are skipped (R1 already judged that text, so a
 /// wrong duplicated introduction is reported once). Strips and unparsable texts with no roll after them (filler
-/// rolls) are neither checked nor warned about. A lane without any parseable roll text is skipped; when no lane
-/// has one, the result is the single warning <see cref="NoRollTexts"/>.
+/// rolls) are neither checked nor warned about. A lane without any parseable roll text is skipped, with one
+/// warning "lane k: roll texts have no number range" when texts that look like roll texts introduce its rolls;
+/// when no lane has a parseable text and none warned that way, the result is the single warning
+/// <see cref="NoRollTexts"/>.
 /// </summary>
 public static class RollTextCheck
 {
+    /// <summary>
+    /// The one warning for a CSV with roll structure in which no lane has a parseable roll text and no lane has
+    /// roll-like texts without a range (those warn per lane instead).
+    /// </summary>
+    public const string NoRollTexts = "CSV has no roll texts — roll texts not checked";
+
     private static readonly Regex Range = new(
         @"(?:^|\|)\s*(?<from>[A-Za-z0-9]+)\s*[-–]\s*(?<to>[A-Za-z0-9]+)\s*(?:\||$)",
         RegexOptions.CultureInvariant);
 
     /// <summary>The first "|"-delimited "A - B" (hyphen or en dash) segment of a roll text, or null.</summary>
-    /// <summary>The one warning for a CSV with roll structure in which no lane has a parseable roll text.</summary>
-    public const string NoRollTexts = "CSV has no roll texts — roll texts not checked";
-
     public static (string From, string To)? ParseRange(string text)
     {
         var m = Range.Match(text ?? "");
         return m.Success ? (m.Groups["from"].Value, m.Groups["to"].Value) : null;
     }
+
+    private static bool LooksLikeRollText(string text) =>
+        text.Contains('|') ||
+        text.StartsWith("Rol", StringComparison.OrdinalIgnoreCase) ||
+        text.StartsWith("Rulle", StringComparison.OrdinalIgnoreCase);
 
     public static RollTextResult Check(VerificationCsv csv, RollStructure rolls)
     {
@@ -41,14 +51,24 @@ public static class RollTextCheck
 
         bool UsesRollTexts(int lane) =>
             rolls.Blocks(lane).SelectMany(b => b.Texts).Any(t => ParseRange(t.Text) is not null);
+
+        // A lane without parseable roll texts whose rolls are introduced by texts that look like roll texts:
+        // its texts lost their number range. Filler texts after the last roll introduce nothing.
+        bool HasRangelessRollTexts(int lane) =>
+            rolls.Rolls(lane).Where(r => !r.IsStrip).Select(rolls.BlockBefore)
+                .Any(b => b is not null && b.Texts.Any(t => LooksLikeRollText(t.Text)));
+
+        var rangeless = Enumerable.Range(1, csv.LaneCount)
+            .Where(k => !UsesRollTexts(k) && HasRangelessRollTexts(k))
+            .Select(k => $"lane {k}: roll texts have no number range").ToList();
         if (!Enumerable.Range(1, csv.LaneCount).Any(UsesRollTexts))
-            return new RollTextResult(Array.Empty<string>(), new[] { NoRollTexts });
+            return new RollTextResult(Array.Empty<string>(), rangeless.Count > 0 ? rangeless : new[] { NoRollTexts });
 
         var problems = new List<string>();
-        var warnings = new List<string>();
+        var warnings = new List<string>(rangeless);
         for (var lane = 1; lane <= csv.LaneCount; lane++)
         {
-            // A lane without any parseable roll text does not use roll texts: nothing to check or warn about.
+            // A lane without any parseable roll text is not checked (it may have warned above).
             if (!UsesRollTexts(lane)) continue;
             var runs = rolls.Rolls(lane);
             var laneProblems = new List<(int Row, string Message)>();
