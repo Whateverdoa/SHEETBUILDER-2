@@ -391,9 +391,14 @@ describe('VerificationPanel roll report', () => {
     expect(screen.getByText('Rolls check · 131 of 12034 CSV rows checked · 12034 PDF pages')).toBeInTheDocument()
   })
 
-  it('adds the fallback note for FirstAndLast', () => {
+  it('adds the fallback note for FirstAndLast with the row count from the report', () => {
+    renderWithClient(<VerificationPanel verification={report({ selection: 'FirstAndLast', fallbackRows: 7 })} />)
+    expect(screen.getByText(/\(no roll structure: first and last 7 rows\)/)).toBeInTheDocument()
+  })
+
+  it('leaves the number out of the fallback note when the report has none', () => {
     renderWithClient(<VerificationPanel verification={report({ selection: 'FirstAndLast' })} />)
-    expect(screen.getByText(/\(no roll structure: first and last 10 rows\)/)).toBeInTheDocument()
+    expect(screen.getByText(/\(no roll structure: first and last rows\)/)).toBeInTheDocument()
   })
 
   it('renders legacy Quick mode as stored', () => {

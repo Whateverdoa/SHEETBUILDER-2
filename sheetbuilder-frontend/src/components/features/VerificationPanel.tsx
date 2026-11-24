@@ -86,7 +86,10 @@ export function VerificationPanel({ verification, className }: VerificationPanel
         <p className="text-xs text-slate-600 dark:text-slate-400">
           {verification.mode} check · {verification.rowsChecked} of {verification.csvRows} CSV rows checked ·{' '}
           {verification.pdfPages} PDF pages
-          {verification.selection === 'FirstAndLast' && ' (no roll structure: first and last 10 rows)'}
+          {verification.selection === 'FirstAndLast' &&
+            (verification.fallbackRows != null
+              ? ` (no roll structure: first and last ${verification.fallbackRows} rows)`
+              : ' (no roll structure: first and last rows)')}
         </p>
       )}
 

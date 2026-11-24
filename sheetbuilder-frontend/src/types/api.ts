@@ -55,6 +55,8 @@ export interface VerificationReport {
   /** CSV used for the check, relative to the Cerm root; absent when no CSV was used. */
   csvPath?: string | null
   selection?: 'RollBoundaries' | 'FirstAndLast'
+  /** With FirstAndLast: rows taken from the start and from the end (absent on older reports). */
+  fallbackRows?: number | null
   rollProblems?: string[]
   rollWarnings?: string[]
   fixedBarcodes?: FixedBarcodeFinding[]
