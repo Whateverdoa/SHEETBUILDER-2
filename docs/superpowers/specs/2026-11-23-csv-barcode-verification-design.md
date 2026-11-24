@@ -212,3 +212,147 @@ The block must not be avoidable. Today there are three ways around a download lo
   existing process request, and an override endpoint; frontend changes in `ProcessingForm` and
   `ProcessingResults`.
 - Whether verification runs before, after, or alongside imposition, as long as the constraints hold.
+
+## Addendum 2026-11-24: roll-boundary check, joined printed numbers, fixed-barcode confirmation
+
+Decided with the user on 2026-11-24 after the first round ran on real jobs. Where this addendum and the
+sections above disagree, **this addendum wins**; each superseded point is named below. Everything not
+named here (Cerm lookup and picker, Outcome rules for wrong / not read, override with reason, 423/503
+locking, closed bypasses, `JobVerification` table) stays as designed.
+
+### 1. Rolls mode replaces Quick and Full (decided)
+
+Supersedes: Goals "Two check modes per job: Quick … and Full … plus Off"; "What gets checked" row
+selection ("Quick: rows 1–10 and the last 10; Full: all rows"); Configuration `DefaultMode: Quick` and
+`QuickRows`; Constraints "Quick mode must add only seconds. Full mode may take minutes … use multiple
+cores"; the CSV standard's "`omschrijving_k` is an optional roll text (not checked by this feature)".
+
+Rationale (user): checking the whole job is overkill; what goes wrong at the press goes wrong at roll
+beginnings and ends.
+
+- Modes are **Off** and **Rolls**; **Rolls is the default** (`Verification:DefaultMode = Rolls`).
+- **Production roll**: for lane k, a maximal run of consecutive rows whose `pdf_k` is not a covering
+  background (on every real job: `leeg.pdf`). Rows whose `pdf_k` is covering (`stans.pdf`) are blank/die
+  labels that form a block between rolls. Runs are computed **per lane**; lanes usually change together
+  but need not (A06234 lanes 3–7 end in a filler roll that lanes 1–2 do not have).
+- **Rows checked**: for every lane, the first `RollBoundaryRows` and last `RollBoundaryRows` rows of every
+  production roll, plus the first and last `RollBoundaryRows` label rows of the whole job (rows with at
+  least one uncovered lane). Union, deduplicated; a selected row is read once and checked for all its
+  uncovered lanes. `Verification:RollBoundaryRows = 5`.
+- **Fallback** when the CSV has no roll structure (no row in any lane has a covering `pdf_k`, which
+  includes an empty `pdf_k` column): first 10 + last 10 rows that have an uncovered lane (the old Quick
+  selection, including its rule that fully covered rows are skipped). `Verification:FallbackRows = 10`.
+  The report says which selection was used.
+- **Old values**: stored or sent `Quick` / `Full` (database rows, results saved in the browser, API
+  callers, config) must not crash. On input (request field, config) both map to **Rolls**. Old
+  `JobVerification` rows and old saved reports display their stored mode unchanged.
+- **Full mode is removed** (no row selection for it any more). The multi-worker read loop
+  (`MaxDegreeOfParallelism`, default 4) **stays**: Rolls reads 50–131 rows on the real jobs (vs 20 in
+  Quick), and the per-page PDF reload in `PdfPageInspector` (`Conversion.ToImage(bytes, page)`, which
+  re-opens the whole document per call; Quick on Weber 916202 took 19.5 s for 20 rows) is accepted for
+  Rolls volumes rather than reworked. Per-job times are recorded in the acceptance run.
+
+#### Roll structure observed on the real CSVs (2026-11-24)
+
+| Job | Lanes | Rows | Runs per lane | Roll size | Rows checked by Rolls |
+|---|---|---|---|---|---|
+| Weber A17291 vdp1 | 3 | 12034 | 14 | 984 | 131 |
+| Etiflex S-103096 vdp1 | 4 | 20330 | 10 | 2500 | 100 |
+| Weber A06234 | 7 | 27969 | 13 (lanes 1–2), 11 (lanes 3–7) | 2500 | 130 |
+| Weber 916202 vdp1 | 6 | 48815 | 5 | 16000 | 50 |
+
+All four have stans blocks, so the fallback is not exercised by any real job (only by unit tests).
+The pattern is the same on all four, and richer than "one roll text per stans block":
+
+- Row 1 is a single stans row with no text, followed by a short **lead-in strip** (5–34 rows) repeating
+  the first labels of roll 1.
+- The first big stans block is a **job header**: the first roll's text and the last roll's text on two
+  rows near its start (e.g. "Rol 001 …", "Rol 034 …"), then the introduction of roll 1.
+- Each roll is **introduced by its own text twice** on two consecutive rows near the end of the stans
+  block before it (e.g. rows 1055 and 1056: "Rol 004 | 51603321 - 51604304 | 984 etiketten").
+- The last stans block is a **job trailer** ending with the first roll's and the last roll's texts, followed
+  by a short **run-out strip** (6–35 rows) repeating the last labels of the last roll.
+- A06234 lanes 3–7 have a **filler roll**: "Rol 73 | LEGE ROL (opvulrol) | 2500 etiketten", no number range,
+  and no printed rows after it (the whole roll is stans).
+- No text ever appears on a printed (`leeg.pdf`) row.
+
+### 2. Roll-text check (decided; rule details are the builder's reading of the real CSVs above)
+
+- **Range parse**: the number range is the anchor, the wording around it is ignored ("Rol", "Rulle",
+  "etiketten", "etiketter", …): a `|`-delimited segment of the form `A - B` (hyphen or en dash, values
+  alphanumeric, e.g. `D2640001`, `2761991211`). A text without such a segment is **unparsable**.
+- **Strip**: the first or last run of a lane, when the lane has at least two runs and the run is shorter than
+  half of the lane's longest run. Strips are sample labels, not rolls: they get no roll-text check and no
+  warning. Rolls are numbered per lane counting non-strip runs only (roll 1 = first real roll).
+- **Introduction (R1)**: for each non-strip run, the last non-empty `omschrijving_k` in the stans block just
+  before it (same lane) is its roll text. Its range must equal the run's first and last `Kolom_k`.
+  Mismatch → **Blocked**: `lane 2 roll 3: roll text says 51601353 - 51602336, CSV roll runs 51601354 - 51602337`.
+- **Missing / unparsable (R2)**: a non-strip run whose preceding block has no text, or whose roll text is
+  unparsable → **warning, never a block**: `lane 1 roll 4 (rows 3048–4031): no roll text` /
+  `lane 3 roll 11 (rows …): roll text "…" has no number range`.
+- **Every roll text names a roll of its lane (R3)**: every other parseable text in lane k (header and
+  trailer texts, the first copy of a duplicated introduction) must equal the first and last `Kolom_k` of
+  some run of lane k; otherwise **Blocked**: `lane 1 row 1055: roll text says X - Y, no roll in lane 1 runs X - Y`.
+  R3 is what catches an alteration of only one of the two duplicated texts. Unparsable texts with no
+  roll after them (the filler roll) are neither checked nor warned about.
+- The roll-text check is pure CSV logic and always runs in Rolls mode (it does not depend on the PDF);
+  its problems and warnings are listed in the report next to the lane findings.
+
+### 3. Printed numbers drawn one digit at a time (decided)
+
+Supersedes: the printed-number check's assumption that a number arrives as one word of text.
+
+Esko draws some numbers (Etiflex S-103096) with one text-show per digit, so the word builder never forms
+the number and the printed-number check is effectively off (Etiflex ended PassedWithWarnings). Glyphs
+from consecutive text-shows are now joined into one word when they lie on the same base line and the gap
+between them is small relative to the glyph height (exact thresholds in the plan). Etiflex must end
+**Passed**, not PassedWithWarnings. Joining never crosses whitespace or a gap the size of a lane gutter.
+
+### 4. Fixed-barcode confirmation (decided)
+
+Supersedes: "*My call:* a decoded barcode that matches no column and has the same value on every checked
+row is treated as static artwork: reported, not counted as wrong".
+
+Labels can legitimately carry more than one barcode, but a "static" one can also be a variable barcode
+wired to a constant column (e.g. an order number). New rule:
+
+- A static non-CSV barcode (the existing detection: same value on at least half of the checked rows,
+  never equal to a `Kolom` value of its row) **blocks** with a specific reason, e.g.
+  `extra barcode found in lanes 1–3: CODE_128 'ORD5001', same on every label — is this fixed artwork?`,
+  unless a confirmation exists for it.
+- In the VerificationPanel the operator can answer **"This is fixed artwork"** with a name and a reason
+  (reason at least 10 characters, like the override). This stores a confirmation per barcode and, when
+  unconfirmed fixed barcodes were the job's only blocking reason, releases the job in the same database
+  transaction (atomic, like the override). Otherwise the confirmation is stored and the job stays blocked
+  for its other reasons (the override still applies to those). The operator can also leave it blocked.
+- **Scope**: a confirmation is remembered per customer/format = the Cerm folder of the CSV (its first two
+  path segments relative to `CermRoot`, e.g. `Weber/40x25`, compared case-insensitively), per symbology +
+  value. A later job in the same customer/format with the same fixed barcode passes without asking; the
+  report notes `fixed barcode CODE_128 'ORD5001' confirmed by Mike on 2026-11-24`. When the CSV has no
+  Cerm key (outside `CermRoot`, or fewer than three path segments below it), the confirmation applies to
+  that job only.
+- New table `FixedBarcodeConfirmation`, created with an explicit `CREATE TABLE IF NOT EXISTS` in
+  `DatabaseInitializer` (the production database exists; `EnsureCreated` will not add tables), following
+  the `JobVerification` pattern. `JobVerification` itself gets no new columns: a released job's row gets
+  its `Outcome` and `ReportJson` updated, so the existing lock check unlocks it.
+- Unchanged: variable non-CSV barcodes (wrong); the sporadic-misread rule (a decode in a symbology the job
+  does not use, whose value is in no `Kolom` column, on fewer than half of a lane's rows → ignored; on half
+  or more → wrong).
+- Safety defaults unchanged: blocked downloads answer 423, an unreadable store 503; nothing fails open.
+  If confirmations cannot be read while verifying, the job is verified as if none existed (so a fixed
+  barcode blocks).
+
+### Outcome rules (additions to the table above)
+
+| Situation | Result |
+|---|---|
+| Roll text range ≠ the roll it introduces, or a roll text names no roll of its lane | **Blocked**, roll message |
+| Roll without roll text, or roll text without number range | **Passed with warning** |
+| Static non-CSV barcode without confirmation | **Blocked**: "extra barcode found in …" |
+| Static non-CSV barcode with confirmation in scope | not blocking; noted "confirmed by … on …" |
+
+### Configuration (replaces the Configuration list where it differs)
+
+- `Verification:DefaultMode`: `Rolls` (`Quick` / `Full` accepted and read as `Rolls`).
+- `Verification:RollBoundaryRows`: 5. `Verification:FallbackRows`: 10 (replaces `QuickRows`).
+- `Verification:MaxDegreeOfParallelism`: 4 (unchanged).
