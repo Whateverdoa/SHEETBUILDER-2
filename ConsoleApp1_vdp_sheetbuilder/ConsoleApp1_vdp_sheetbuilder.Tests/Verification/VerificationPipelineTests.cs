@@ -450,7 +450,8 @@ public sealed class VerificationPipelineTests : IDisposable
 
         var again = await StartAsync(client, Form(pdf, "J1_vdp1.pdf", csv));
 
-        Assert.Equal("VerificationFailed", again.Stage);
+        // The override released the job: the duplicate reports it as completed and unlocked.
+        Assert.Equal("Completed", again.Stage);
         Assert.False(again.Result!.DownloadLocked);
         var stored = await Stored(app, first.JobId!);
         Assert.Equal("Checked by hand - Mike", stored!.OverrideReason);
