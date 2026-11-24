@@ -74,22 +74,26 @@ public class RollTextCheckTests
 
     // The real pattern, rows: 1 stans; lead-in 2–6; header 7–12 (texts 8, 9, 11, 12); roll 1 13–32;
     // block 33–36 (texts 34, 35); roll 2 37–56; trailer 57–60 (texts 59, 60); run-out 61–66.
+    // leadIn / runOut: the label values of the strips (null runOut: the lane ends with the trailer).
     private static LaneSpec RealPattern(
         string headerFirst = Roll1, string headerLast = Roll2,
-        string? intro2First = Roll2, string? intro2Last = Roll2)
+        string? intro2First = Roll2, string? intro2Last = Roll2,
+        (int From, int To)? leadIn = null, (int From, int To)? runOut = null, bool noRunOut = false)
     {
         var block2 = new Dictionary<int, string>();
         if (intro2First != null) block2[1] = intro2First;
         if (intro2Last != null) block2[2] = intro2Last;
-        return new LaneSpec()
+        var (inFrom, inTo) = leadIn ?? (1001, 1005);
+        var (outFrom, outTo) = runOut ?? (1035, 1040);
+        var lane = new LaneSpec()
             .Stans(1)
-            .Labels(1001, 1005)
+            .Labels(inFrom, inTo)
             .Stans(6, new() { [1] = headerFirst, [2] = headerLast, [4] = Roll1, [5] = Roll1 })
             .Labels(1001, 1020)
             .Stans(4, block2)
             .Labels(1021, 1040)
-            .Stans(4, new() { [2] = Roll1, [3] = Roll2 })
-            .Labels(1035, 1040);
+            .Stans(4, new() { [2] = Roll1, [3] = Roll2 });
+        return noRunOut ? lane : lane.Labels(outFrom, outTo);
     }
 
     private static RollTextResult Check(VerificationCsv csv) =>
@@ -214,6 +218,80 @@ public class RollTextCheckTests
 
         Assert.Empty(result.Problems);
         Assert.Empty(result.Warnings);
+    }
+
+    // Fix round 1, I1: strips too long for the size rule are still recognised by what surrounds them.
+    [Theory]
+    [InlineData(1026, 1040)] // 15-row run-out (not < half of 20)
+    [InlineData(1011, 1040)] // 30-row run-out, longer than the rolls
+    public void LongRunOutAfterTrailer_NoProblemsNoWarnings(int from, int to)
+    {
+        var result = Check(Build(RealPattern(runOut: (from, to))));
+
+        Assert.Empty(result.Problems);
+        Assert.Empty(result.Warnings);
+    }
+
+    [Fact]
+    public void LongLeadIn_NoProblemsNoWarnings()
+    {
+        var result = Check(Build(RealPattern(leadIn: (1001, 1030))));
+
+        Assert.Empty(result.Problems);
+        Assert.Empty(result.Warnings);
+    }
+
+    [Fact]
+    public void MislabelledLastRoll_NewWrongRange_StillBlocks()
+    {
+        const string wrong = "Rol 02 | 1041 - 1060 | 20 etiketten";
+        var result = Check(Build(RealPattern(intro2First: wrong, intro2Last: wrong, noRunOut: true)));
+
+        Assert.Equal(new[] { "lane 1 roll 2: roll text says 1041 - 1060, CSV roll runs 1021 - 1040" }, result.Problems);
+    }
+
+    [Fact]
+    public void LastRollIntroducedWithEarlierRollsText_StillBlocks()
+    {
+        // The last roll's introduction repeats roll 1's text (a trailer-like block), but its labels are new: a roll.
+        var result = Check(Build(RealPattern(intro2First: Roll1, intro2Last: Roll1, noRunOut: true)));
+
+        Assert.Equal(new[] { "lane 1 roll 2: roll text says 1001 - 1020, CSV roll runs 1021 - 1040" }, result.Problems);
+    }
+
+    // Fix round 1, I2: lanes without roll texts get no per-roll warnings.
+    [Fact]
+    public void LaneWithoutStans_InCsvWithStans_NoWarning()
+    {
+        var lane2 = new LaneSpec().Labels(3001, 3066);
+
+        var result = Check(Build(RealPattern(), lane2));
+
+        Assert.Empty(result.Problems);
+        Assert.Empty(result.Warnings);
+    }
+
+    [Fact]
+    public void LaneWithStansButNoTexts_InCsvWithTexts_NoWarning()
+    {
+        var lane2 = new LaneSpec().Stans(1).Labels(2001, 2005).Stans(6).Labels(2001, 2020).Stans(4)
+            .Labels(2021, 2040).Stans(4).Labels(2035, 2040);
+
+        var result = Check(Build(RealPattern(), lane2));
+
+        Assert.Empty(result.Problems);
+        Assert.Empty(result.Warnings);
+    }
+
+    [Fact]
+    public void NoRollTextsAnywhere_SingleCsvWarning()
+    {
+        LaneSpec Bare(int b) => new LaneSpec().Stans(1).Labels(b + 1, b + 20).Stans(3).Labels(b + 21, b + 40);
+
+        var result = Check(Build(Bare(1000), Bare(2000), Bare(3000)));
+
+        Assert.Empty(result.Problems);
+        Assert.Equal(new[] { "CSV has no roll texts — roll texts not checked" }, result.Warnings);
     }
 
     [Fact]

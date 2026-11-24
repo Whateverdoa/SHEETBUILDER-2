@@ -66,7 +66,9 @@ public sealed class RollStructure
             var longest = runs.Count == 0 ? 0 : runs.Max(r => r.Last - r.First + 1);
             bool IsStrip(int i) =>
                 runs.Count >= 2 && (i == 0 || i == runs.Count - 1) &&
-                (runs[i].Last - runs[i].First + 1) * 2 < longest;
+                ((runs[i].Last - runs[i].First + 1) * 2 < longest ||
+                 (i == 0 && IsLeadIn(csv, lane, runs, laneBlocks)) ||
+                 (i == runs.Count - 1 && IsRunOut(csv, lane, runs, laneBlocks)));
 
             var laneRolls = new List<ProductionRoll>();
             var number = 0;
@@ -80,5 +82,50 @@ public sealed class RollStructure
         }
 
         return new RollStructure(any, rolls, blocks);
+    }
+
+    /// <summary>
+    /// The last run is a run-out (whatever its length) when the block before it has roll texts that all name
+    /// earlier runs of the lane (a job trailer) and its first and last labels repeat labels of earlier runs.
+    /// A last roll with new labels stays a roll even when its text wrongly repeats an earlier roll's text.
+    /// </summary>
+    private static bool IsRunOut(VerificationCsv csv, int lane, List<(int First, int Last)> runs, List<StansBlock> blocks)
+    {
+        var run = runs[^1];
+        var before = blocks.FirstOrDefault(b => b.LastRow == run.First - 1);
+        var named = before?.Texts.Select(t => RollTextCheck.ParseRange(t.Text)).Where(r => r is not null)
+            .Select(r => r!.Value).ToList();
+        if (named is null || named.Count == 0) return false;
+
+        var earlier = runs.Take(runs.Count - 1).ToList();
+        var ranges = earlier.Select(r => (csv.Value(r.First, lane).Trim(), csv.Value(r.Last, lane).Trim())).ToHashSet();
+        return named.All(ranges.Contains) && RepeatsLabels(csv, lane, run, earlier);
+    }
+
+    /// <summary>
+    /// The first run is a lead-in (whatever its length) when nothing before it carries a roll text, the block
+    /// after it has a roll text naming a later run (a job header), and its first and last labels repeat labels
+    /// of later runs.
+    /// </summary>
+    private static bool IsLeadIn(VerificationCsv csv, int lane, List<(int First, int Last)> runs, List<StansBlock> blocks)
+    {
+        var run = runs[0];
+        var before = blocks.FirstOrDefault(b => b.LastRow == run.First - 1);
+        if (before is not null && before.Texts.Count > 0) return false;
+        var after = blocks.FirstOrDefault(b => b.FirstRow == run.Last + 1);
+        if (after is null) return false;
+
+        var later = runs.Skip(1).ToList();
+        var ranges = later.Select(r => (csv.Value(r.First, lane).Trim(), csv.Value(r.Last, lane).Trim())).ToHashSet();
+        var namesLater = after.Texts.Any(t => RollTextCheck.ParseRange(t.Text) is { } r && ranges.Contains(r));
+        return namesLater && RepeatsLabels(csv, lane, run, later);
+    }
+
+    private static bool RepeatsLabels(VerificationCsv csv, int lane, (int First, int Last) run, List<(int First, int Last)> others)
+    {
+        var values = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var o in others)
+            for (var row = o.First; row <= o.Last; row++) values.Add(csv.Value(row, lane).Trim());
+        return values.Contains(csv.Value(run.First, lane).Trim()) && values.Contains(csv.Value(run.Last, lane).Trim());
     }
 }

@@ -578,6 +578,33 @@ public class CsvVerifierTests
     }
 
     [Fact]
+    public void NoRollTextsAnywhere_PassesWithOneCsvWarning()
+    {
+        var csv = Csv(40, 3, (r, _) => r == 1 || r == 21, (_, _) => "");
+        var pages = new FakePages(40, (p, _) => Page(p, 3));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.PassedWithWarnings, report.Outcome);
+        Assert.Equal(new[] { "CSV has no roll texts — roll texts not checked" }, report.RollWarnings);
+        Assert.Equal("Passed with warnings: 20 rows checked, 1 roll text warning", report.Headline);
+    }
+
+    [Fact]
+    public void LaneWithoutStans_InCsvWithStans_Passes()
+    {
+        // Lanes 1 and 3 have stans rows 1 and 21 with roll texts; lane 2 is printed on every row.
+        var csv = Csv(40, 3, (r, k) => k != 2 && (r == 1 || r == 21));
+        var pages = new FakePages(40, (p, _) => Page(p, 3));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Empty(report.RollWarnings);
+        Assert.Empty(report.RollProblems);
+    }
+
+    [Fact]
     public void Report_NamesRowSelection()
     {
         var stans = CsvVerifier.Verify(RealLike(), new FakePages(40, (p, _) => Page(p, 3)), VerificationMode.Rolls, Options);

@@ -84,4 +84,70 @@ public class RollStructureTests
         Assert.False(RollStructure.Analyse(Lanes(new[] { "LLLL" }), Covering).HasRolls);
         Assert.False(RollStructure.Analyse(Lanes(new[] { "...." }), Covering).HasRolls);
     }
+
+    // Fix round 1, I1. Lane: row 1 stans; lead-in; header; roll 1 (1001-1020); block; roll 2 (1021-1040);
+    // trailer naming rolls 1 and 2; run-out. Values: printed rows carry the given numbers, stans rows "0".
+    private static VerificationCsv Shaped((int From, int To) leadIn, (int From, int To)? runOut,
+        string roll2Intro = "Rol 02 | 1021 - 1040 | 20 etiketten")
+    {
+        const string roll1 = "Rol 01 | 1001 - 1020 | 20 etiketten", roll2 = "Rol 02 | 1021 - 1040 | 20 etiketten";
+        var kinds = new StringBuilder();
+        var values = new List<string>();
+        var texts = new Dictionary<int, string>();
+        void Stans(int n, params (int Offset, string Text)[] t)
+        {
+            var start = kinds.Length + 1;
+            kinds.Append('S', n);
+            for (var i = 0; i < n; i++) values.Add("0");
+            foreach (var (o, x) in t) texts[start + o] = x;
+        }
+        void Labels(int from, int to)
+        {
+            for (var v = from; v <= to; v++) { kinds.Append('L'); values.Add(v.ToString()); }
+        }
+        Stans(1);
+        Labels(leadIn.From, leadIn.To);
+        Stans(4, (1, roll1), (2, roll2), (3, roll1));
+        Labels(1001, 1020);
+        Stans(3, (2, roll2Intro));
+        Labels(1021, 1040);
+        Stans(3, (1, roll1), (2, roll2));
+        if (runOut is { } r) Labels(r.From, r.To);
+
+        var sb = new StringBuilder("Kolom_1,pdf_1,omschrijving_1\n");
+        for (var row = 1; row <= kinds.Length; row++)
+            sb.Append($"{values[row - 1]},{(kinds[row - 1] == 'S' ? "stans.pdf" : "leeg.pdf")},{texts.GetValueOrDefault(row, "")}\n");
+        var path = Path.Combine(Path.GetTempPath(), $"verif-{Guid.NewGuid():N}.csv");
+        File.WriteAllText(path, sb.ToString());
+        return VerificationCsv.Load(path);
+    }
+
+    [Theory]
+    [InlineData(1026, 1040)] // 15 rows: too long for the size rule (rolls of 20)
+    [InlineData(1011, 1040)] // 30 rows: longer than the rolls
+    public void Analyse_RunOutAfterTrailer_IsStrip(int from, int to)
+    {
+        var rolls = RollStructure.Analyse(Shaped((1001, 1005), (from, to)), Covering).Rolls(1);
+
+        Assert.Equal(new[] { true, false, false, true }, rolls.Select(r => r.IsStrip));
+        Assert.Equal(new[] { 0, 1, 2, 0 }, rolls.Select(r => r.Number));
+    }
+
+    [Fact]
+    public void Analyse_LongLeadInBeforeHeader_IsStrip()
+    {
+        var rolls = RollStructure.Analyse(Shaped((1001, 1030), (1035, 1040)), Covering).Rolls(1);
+
+        Assert.Equal(new[] { true, false, false, true }, rolls.Select(r => r.IsStrip));
+        Assert.Equal(new[] { 0, 1, 2, 0 }, rolls.Select(r => r.Number));
+    }
+
+    [Fact]
+    public void Analyse_LastRollWithNewLabels_IsARoll_EvenIfItsTextNamesAnEarlierRoll()
+    {
+        var rolls = RollStructure.Analyse(Shaped((1001, 1005), null, roll2Intro: "Rol 01 | 1001 - 1020 | 20 etiketten"),
+            Covering).Rolls(1);
+
+        Assert.Equal(new[] { true, false, false }, rolls.Select(r => r.IsStrip));
+    }
 }

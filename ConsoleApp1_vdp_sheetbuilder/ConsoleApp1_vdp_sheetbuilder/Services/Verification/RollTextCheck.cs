@@ -16,7 +16,8 @@ public sealed record RollTextResult(IReadOnlyList<string> Problems, IReadOnlyLis
 /// R3: every other parseable text in the lane must name some run of the lane (first and last Kolom_k), else
 /// Blocked; texts identical to a text R1 evaluated in the lane are skipped (R1 already judged that text, so a
 /// wrong duplicated introduction is reported once). Strips and unparsable texts with no roll after them (filler
-/// rolls) are neither checked nor warned about.
+/// rolls) are neither checked nor warned about. A lane without any parseable roll text is skipped; when no lane
+/// has one, the result is the single warning <see cref="NoRollTexts"/>.
 /// </summary>
 public static class RollTextCheck
 {
@@ -25,6 +26,9 @@ public static class RollTextCheck
         RegexOptions.CultureInvariant);
 
     /// <summary>The first "|"-delimited "A - B" (hyphen or en dash) segment of a roll text, or null.</summary>
+    /// <summary>The one warning for a CSV with roll structure in which no lane has a parseable roll text.</summary>
+    public const string NoRollTexts = "CSV has no roll texts — roll texts not checked";
+
     public static (string From, string To)? ParseRange(string text)
     {
         var m = Range.Match(text ?? "");
@@ -35,10 +39,17 @@ public static class RollTextCheck
     {
         if (!rolls.HasRolls) return RollTextResult.None;
 
+        bool UsesRollTexts(int lane) =>
+            rolls.Blocks(lane).SelectMany(b => b.Texts).Any(t => ParseRange(t.Text) is not null);
+        if (!Enumerable.Range(1, csv.LaneCount).Any(UsesRollTexts))
+            return new RollTextResult(Array.Empty<string>(), new[] { NoRollTexts });
+
         var problems = new List<string>();
         var warnings = new List<string>();
         for (var lane = 1; lane <= csv.LaneCount; lane++)
         {
+            // A lane without any parseable roll text does not use roll texts: nothing to check or warn about.
+            if (!UsesRollTexts(lane)) continue;
             var runs = rolls.Rolls(lane);
             var laneProblems = new List<(int Row, string Message)>();
             var evaluated = new HashSet<string>(StringComparer.Ordinal);
