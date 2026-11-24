@@ -297,4 +297,122 @@ public class PdfPageInspectorTests : IDisposable
         var only = Assert.Single(r.Barcodes);
         Assert.Equal("D2640001", only.Value);
     }
+    // Draws text one glyph per BeginText/ShowText/EndText, as Esko does for Etiflex numbers: each glyph at its
+    // natural advance plus extraGap, along the text matrix direction (a, b); up is (-b, a).
+    private static void DrawPerGlyph(PdfCanvas canvas, string text, float x, float y, float size,
+        float extraGap = 0, float a = 1, float b = 0, Func<int, float>? lift = null)
+    {
+        var font = PdfFontFactory.CreateFont(StandardFonts.HELVETICA);
+        var along = 0f;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var up = lift?.Invoke(i) ?? 0;
+            var gx = x + a * along - b * up;
+            var gy = y + b * along + a * up;
+            canvas.BeginText().SetFontAndSize(font, size).SetTextMatrix(a, b, -b, a, gx, gy)
+                .ShowText(text[i].ToString()).EndText();
+            along += font.GetWidth(text[i].ToString(), size) + extraGap;
+        }
+    }
+
+    private float SingleShowCentre(string text, float x, float y, float size, float a = 1, float b = 0)
+    {
+        var path = Fixture((doc, canvas) =>
+        {
+            var font = PdfFontFactory.CreateFont(StandardFonts.HELVETICA);
+            canvas.BeginText().SetFontAndSize(font, size).SetTextMatrix(a, b, -b, a, x, y).ShowText(text).EndText();
+        });
+        using var inspector = Open(path);
+        return Assert.Single(inspector.Read(1).Text, t => t.Text == text).CentreX;
+    }
+
+    [Fact]
+    public void Read_DigitsShownOneByOne_AreJoinedIntoOneWord()
+    {
+        var path = Fixture((doc, canvas) => DrawPerGlyph(canvas, "11880001", 200, 100, 10));
+        using var inspector = Open(path);
+        var r = inspector.Read(1);
+        var word = Assert.Single(r.Text, t => t.Text == "11880001");
+        var expected = SingleShowCentre("11880001", 200, 100, 10);
+        Assert.InRange(word.CentreX, expected - 2, expected + 2);
+    }
+
+    [Fact]
+    public void Read_DigitsOneByOne_WithSmallKerningGap_Joined()
+    {
+        var path = Fixture((doc, canvas) => DrawPerGlyph(canvas, "11880001", 200, 100, 10, extraGap: 1.5f));
+        using var inspector = Open(path);
+        Assert.Single(inspector.Read(1).Text, t => t.Text == "11880001");
+    }
+
+    [Fact]
+    public void Read_NumbersInNeighbouringLanes_NotJoined()
+    {
+        // "1188" at 10 pt from x = 200 ends at x = 222.24; "2250" starts at x = 260 (gap > 3.5 x size).
+        var path = Fixture((doc, canvas) =>
+        {
+            DrawPerGlyph(canvas, "1188", 200, 100, 10);
+            DrawPerGlyph(canvas, "2250", 260, 100, 10);
+        });
+        using var inspector = Open(path);
+        var text = inspector.Read(1).Text;
+        Assert.Single(text, t => t.Text == "1188");
+        Assert.Single(text, t => t.Text == "2250");
+        Assert.DoesNotContain(text, t => t.Text.Contains("11882250"));
+    }
+
+    [Fact]
+    public void Read_DifferentBaselines_NotJoined()
+    {
+        var path = Fixture((doc, canvas) => DrawPerGlyph(canvas, "12", 200, 100, 10, lift: i => i == 1 ? 4 : 0));
+        using var inspector = Open(path);
+        var text = inspector.Read(1).Text;
+        Assert.Single(text, t => t.Text == "1");
+        Assert.Single(text, t => t.Text == "2");
+        Assert.DoesNotContain(text, t => t.Text == "12");
+    }
+
+    [Fact]
+    public void Read_RotatedDigitsOneByOne_Joined()
+    {
+        // Reading top to bottom: direction (0, -1).
+        var path = Fixture((doc, canvas) => DrawPerGlyph(canvas, "11880001", 300, 350, 10, a: 0, b: -1));
+        using var inspector = Open(path);
+        var word = Assert.Single(inspector.Read(1).Text, t => t.Text == "11880001");
+        var expected = SingleShowCentre("11880001", 300, 350, 10, a: 0, b: -1);
+        Assert.InRange(word.CentreX, expected - 2, expected + 2);
+    }
+
+    [Fact]
+    public void Verify_PerDigitNumbers_Pass()
+    {
+        // Etiflex S103096 layout in small: 3 lanes, a Code 128 per label and its number below, drawn digit by digit.
+        static string Value(int row, int lane) => $"118{lane}{row:D4}";
+        const int rows = 12, lanes = 3;
+        var path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"inspector-{Guid.NewGuid():N}.pdf");
+        _files.Add(path);
+        using (var doc = new PdfDocument(new PdfWriter(path)))
+        {
+            for (var r = 1; r <= rows; r++)
+            {
+                var canvas = new PdfCanvas(doc.AddNewPage(new iText.Kernel.Geom.PageSize(600, 200)));
+                for (var k = 1; k <= lanes; k++)
+                {
+                    var x = 40f + 200f * (k - 1);
+                    DrawCode128(doc, canvas, Value(r, k), x, 100, height: 40, bar: 1.2f);
+                    DrawPerGlyph(canvas, Value(r, k), x + 10, 70, 10);
+                }
+            }
+        }
+        var csvPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"inspector-{Guid.NewGuid():N}.csv");
+        _files.Add(csvPath);
+        File.WriteAllLines(csvPath, new[] { string.Join(",", Enumerable.Range(1, lanes).Select(k => $"Kolom_{k},pdf_{k},omschrijving_{k}")) }
+            .Concat(Enumerable.Range(1, rows).Select(r => string.Join(",", Enumerable.Range(1, lanes).Select(k => $"{Value(r, k)},leeg.pdf,")))));
+
+        var report = CsvVerifier.Verify(VerificationCsv.Load(csvPath), () => Open(path), VerificationMode.Rolls,
+            new VerificationOptions());
+
+        Assert.True(report.Outcome == VerificationOutcome.Passed,
+            report.Headline + "; " + string.Join("; ", report.Lanes.Select(l => l.Summary)));
+    }
 }

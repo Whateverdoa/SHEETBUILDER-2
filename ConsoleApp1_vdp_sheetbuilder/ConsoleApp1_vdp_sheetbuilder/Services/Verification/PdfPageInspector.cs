@@ -173,7 +173,7 @@ public sealed class PdfPageInspector : IPageInspector
     {
         var listener = new WordListener(frame);
         new PdfCanvasProcessor(listener).ProcessPageContent(page);
-        return listener.Runs;
+        return listener.BuildWords();
     }
 
     /// <summary>
@@ -214,39 +214,99 @@ public sealed class PdfPageInspector : IPageInspector
         }
     }
 
+    /// <summary>
+    /// Collects the page's glyphs and builds words from them. Within one text-show a word ends at whitespace.
+    /// Across text-shows a glyph continues the word when it sits on the previous glyph's base line, right after
+    /// it: Esko draws each digit of a number as its own text-show, and those digits must form one number.
+    /// </summary>
     private sealed class WordListener : IEventListener
     {
+        // Thresholds for joining glyphs of different text-shows, relative to the previous glyph's height h.
+        private const float MinDirectionDot = 0.9998f;
+        private const float MaxBaselineOffset = 0.2f;
+        private const float MinGap = -0.2f;
+        private const float MaxGap = 0.3f;
+
         private readonly PageFrame _frame;
-        public List<TextRun> Runs { get; } = new();
+        private readonly List<Glyph> _glyphs = new();
+        private int _show;
 
         public WordListener(PageFrame frame) => _frame = frame;
+
+        /// <summary>A glyph in content order (base line in user space, rendered x of its box's left and right
+        /// middles), or a whitespace break when Text is null.</summary>
+        private readonly record struct Glyph(string? Text, int Show, Vector? Start, Vector? End, float Height,
+            float Xa, float Xb);
+
+        /// <summary>The page's words in content order; call after the page content has been processed.</summary>
+        public List<TextRun> BuildWords()
+        {
+            var runs = new List<TextRun>();
+            var word = new System.Text.StringBuilder();
+            Glyph? first = null, last = null;
+            void Flush()
+            {
+                if (word.Length > 0 && first is { } f && last is { } l)
+                    runs.Add(new TextRun(word.ToString(), (f.Xa + l.Xb) / 2f));
+                word.Clear(); first = null; last = null;
+            }
+
+            foreach (var g in _glyphs)
+            {
+                if (g.Text is null) { Flush(); continue; }
+                if (last is { } prev && prev.Show != g.Show && !Continues(prev, g)) Flush();
+                first ??= g;
+                last = g;
+                word.Append(g.Text);
+            }
+            Flush();
+            return runs;
+        }
+
+        private static bool Continues(Glyph prev, Glyph g)
+        {
+            var prevDir = prev.End!.Subtract(prev.Start!);
+            var gDir = g.End!.Subtract(g.Start!);
+            if (prevDir.Length() <= 0 || gDir.Length() <= 0) return false;
+            var u = prevDir.Normalize();
+            if (u.Dot(gDir.Normalize()) < MinDirectionDot) return false;
+            var h = prev.Height;
+            var d = g.Start!.Subtract(prev.End!);
+            var along = u.Dot(d);
+            var across = Math.Abs(u.Get(0) * d.Get(1) - u.Get(1) * d.Get(0));
+            return across <= MaxBaselineOffset * h && along >= MinGap * h && along <= MaxGap * h;
+        }
 
         public void EventOccurred(IEventData data, EventType type)
         {
             if (type != EventType.RENDER_TEXT || data is not TextRenderInfo info) return;
-
-            // Each word gets its own centre: the middle of its glyph box, i.e. halfway between base line and
-            // ascent line across the word. For turned text the base line alone is one side of the glyphs.
-            float? start = null, end = null;
-            var word = new System.Text.StringBuilder();
-            void Flush()
-            {
-                if (word.Length > 0 && start.HasValue && end.HasValue)
-                    Runs.Add(new TextRun(word.ToString(), (start.Value + end.Value) / 2f));
-                word.Clear(); start = null; end = null;
-            }
+            var show = _show++;
+            var fontSize = FontSizeInUserSpace(info);
 
             foreach (var ch in info.GetCharacterRenderInfos())
             {
                 var text = ch.GetText();
-                if (string.IsNullOrEmpty(text) || text.All(char.IsWhiteSpace)) { Flush(); continue; }
-                var xa = Mid(ch.GetBaseline().GetStartPoint(), ch.GetAscentLine().GetStartPoint());
-                var xb = Mid(ch.GetBaseline().GetEndPoint(), ch.GetAscentLine().GetEndPoint());
-                start ??= xa;
-                end = xb;
-                word.Append(text);
+                if (string.IsNullOrEmpty(text) || text.All(char.IsWhiteSpace))
+                {
+                    _glyphs.Add(new Glyph(null, show, null, null, 0, 0, 0));
+                    continue;
+                }
+                var baseline = ch.GetBaseline();
+                var ascent = ch.GetAscentLine();
+                // Each word gets its own centre: the middle of its glyph box, i.e. halfway between base line and
+                // ascent line across the word. For turned text the base line alone is one side of the glyphs.
+                var xa = Mid(baseline.GetStartPoint(), ascent.GetStartPoint());
+                var xb = Mid(baseline.GetEndPoint(), ascent.GetEndPoint());
+                var height = ascent.GetStartPoint().Subtract(baseline.GetStartPoint()).Length();
+                if (height <= 0) height = fontSize;
+                _glyphs.Add(new Glyph(text, show, baseline.GetStartPoint(), baseline.GetEndPoint(), height, xa, xb));
             }
-            Flush();
+        }
+
+        private static float FontSizeInUserSpace(TextRenderInfo info)
+        {
+            var m = info.GetTextMatrix().Multiply(info.GetGraphicsState().GetCtm());
+            return new Vector(0, info.GetFontSize(), 0).Cross(m).Length();
         }
 
         private float Mid(Vector baseline, Vector ascent) =>
