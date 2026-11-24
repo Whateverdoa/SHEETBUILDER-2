@@ -52,6 +52,9 @@ builder.Services.AddSingleton<IJobHistoryService, JobHistoryService>();
 // Verification of generated sheets against the CSV
 builder.Services.Configure<ConsoleApp1_vdp_sheetbuilder.Services.Verification.VerificationOptions>(
     builder.Configuration.GetSection("Verification"));
+// Legacy Quick/Full in config (DefaultMode) are read as Rolls
+builder.Services.PostConfigure<ConsoleApp1_vdp_sheetbuilder.Services.Verification.VerificationOptions>(o =>
+    o.DefaultMode = ConsoleApp1_vdp_sheetbuilder.Services.Verification.VerificationModes.Normalize(o.DefaultMode));
 builder.Services.AddScoped<ConsoleApp1_vdp_sheetbuilder.Services.Verification.IJobVerificationStore,
     ConsoleApp1_vdp_sheetbuilder.Services.Verification.JobVerificationStore>();
 builder.Services.AddSingleton<ConsoleApp1_vdp_sheetbuilder.Services.Verification.IPageInspectorFactory,

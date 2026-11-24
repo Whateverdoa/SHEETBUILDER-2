@@ -74,8 +74,10 @@ public class CsvVerifierTests
         return new PageReading(row, width, codes, words);
     }
 
-    // 40 rows, row 1 fully covered (like real jobs): Quick checks rows 2..11 and 31..40 = 20 rows.
-    private static VerificationCsv RealLike(int lanes = 3) => Csv(40, lanes, (r, _) => r == 1);
+    // 40 rows, rows 1 and 21 fully covered (like real jobs): Rolls checks rows 2-6, 16-20, 22-26, 36-40 = 20 rows.
+    private static readonly int[] RealLikeCheckedRows =
+        Enumerable.Range(2, 5).Concat(Enumerable.Range(16, 5)).Concat(Enumerable.Range(22, 5)).Concat(Enumerable.Range(36, 5)).ToArray();
+    private static VerificationCsv RealLike(int lanes = 3) => Csv(40, lanes, (r, _) => r == 1 || r == 21);
 
     [Fact]
     public void AllMatch_Passes()
@@ -83,14 +85,14 @@ public class CsvVerifierTests
         var csv = RealLike();
         var pages = new FakePages(40, (p, _) => Page(p, 3));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
         Assert.Equal("Passed: 20 rows checked, all barcodes and printed numbers match the CSV", report.Headline);
         Assert.Equal(20, report.RowsChecked);
         Assert.Equal(40, report.CsvRows);
         Assert.Equal(40, report.PdfPages);
-        Assert.Equal(VerificationMode.Quick, report.Mode);
+        Assert.Equal(VerificationMode.Rolls, report.Mode);
         Assert.Equal(3, report.Lanes.Count);
         Assert.Equal("lane 1: 20/20 OK", report.Lanes[0].Summary);
         Assert.Empty(report.Examples);
@@ -109,7 +111,7 @@ public class CsvVerifierTests
             _ => V(p, k),
         }));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Equal("lane 1: 20/20 barcodes contain Kolom_2, expected Kolom_1", report.Lanes[0].Summary);
@@ -132,7 +134,7 @@ public class CsvVerifierTests
         var csv = RealLike();
         var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: k => k == 2 ? V(p, 1) : V(p, k)));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Equal("lane 1: 20/20 OK", report.Lanes[0].Summary);
@@ -145,7 +147,7 @@ public class CsvVerifierTests
         var csv = Csv(100, 2);
         var pages = new FakePages(99, (p, _) => Page(p, 2));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Equal("CSV does not belong to this PDF: 100 rows, 99 pages", report.Headline);
@@ -162,7 +164,7 @@ public class CsvVerifierTests
         // Values of another run: nothing from the CSV appears anywhere on the pages.
         var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: k => "9" + V(p + 500, k), text: k => "9" + V(p + 500, k)));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.StartsWith("CSV does not belong to this PDF", report.Headline);
@@ -178,7 +180,7 @@ public class CsvVerifierTests
         var pages = new FakePages(40, (p, _) => Page(p, 3,
             barcode: k => V(p, 4 - k), text: k => V(p, 4 - k))); // lanes 1 and 3 swapped everywhere
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.DoesNotContain("does not belong", report.Headline);
@@ -190,10 +192,10 @@ public class CsvVerifierTests
     public void SomeNotRead_PassesWithWarning()
     {
         var csv = RealLike(lanes: 4); // 20 rows x 4 lanes = 80 expected barcodes
-        var missing = new HashSet<(int Row, int Lane)> { (3, 2), (8, 4), (35, 1) };
+        var missing = new HashSet<(int Row, int Lane)> { (3, 2), (17, 4), (36, 1) };
         var pages = new FakePages(40, (p, _) => Page(p, 4, barcode: k => missing.Contains((p, k)) ? null : V(p, k)));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.PassedWithWarnings, report.Outcome);
         Assert.Equal("Passed with warnings: 20 rows checked, 3 barcodes not read", report.Headline);
@@ -212,7 +214,7 @@ public class CsvVerifierTests
         var pages = new FakePages(40, (p, bands) =>
             Page(p, 3, barcode: k => p == 5 && k == 2 && bands is null ? null : V(p, k)));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
         var retries = pages.Calls.Where(c => c.Bands is not null).ToList();
@@ -229,7 +231,7 @@ public class CsvVerifierTests
         var csv = RealLike();
         var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: k => k == 3 ? null : V(p, k)));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Equal("lane 3: no barcode found", report.Lanes[2].Summary);
@@ -249,10 +251,11 @@ public class CsvVerifierTests
             barcode: k => k == 2 && p % 2 == 0 ? null : V(p, k),
             text: k => k == 2 && p % 2 == 0 ? null : V(p, k)));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
-        Assert.Equal("lane 2: 10/10 OK", report.Lanes[1].Summary);
+        Assert.Matches(@"^lane 2: (\d+)/\1 OK$", report.Lanes[1].Summary);
+        Assert.True(report.Lanes[1].Ok < report.RowsChecked);
         Assert.DoesNotContain(pages.Calls, c => c.Bands is not null);
     }
 
@@ -262,7 +265,7 @@ public class CsvVerifierTests
         var csv = RealLike();
         var pages = new FakePages(40, (p, _) => Page(p, 3, text: k => k == 1 ? V(p, 2) : V(p, k)));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Equal("lane 1: 20/20 printed numbers show Kolom_2, expected Kolom_1", report.Lanes[0].Summary);
@@ -283,7 +286,7 @@ public class CsvVerifierTests
             return page with { Text = words.ToList() };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
     }
@@ -294,7 +297,7 @@ public class CsvVerifierTests
         var csv = RealLike();
         var pages = new FakePages(40, (p, _) => Page(p, 3, text: _ => null));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.PassedWithWarnings, report.Outcome);
         Assert.Equal("Passed with warnings: 20 rows checked, 60 printed numbers not found", report.Headline);
@@ -313,7 +316,7 @@ public class CsvVerifierTests
             return page with { Barcodes = codes };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
         Assert.Equal(new[] { "8712345678906" }, report.StaticBarcodes);
@@ -344,25 +347,25 @@ public class CsvVerifierTests
         var centres = new float[] { 60, 260, 460 };
         var pages = new FakePages(40, (p, _) => Page(p, 3, centres: centres, width: 900));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
         Assert.All(report.Lanes, l => Assert.Equal(20, l.Ok));
     }
 
     [Fact]
-    public void Full_ChecksEveryRowAndReportsProgress()
+    public void Rolls_ReportsProgress()
     {
         var csv = RealLike();
         var pages = new FakePages(40, (p, _) => Page(p, 3));
         var progress = new List<(int Done, int Total)>();
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Full, Options, (d, t) => progress.Add((d, t)));
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options, (d, t) => progress.Add((d, t)));
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
-        Assert.Equal(39, report.RowsChecked);
-        Assert.Equal(VerificationMode.Full, report.Mode);
-        Assert.Equal(Enumerable.Range(1, 39).Select(i => (i, 39)), progress);
+        Assert.Equal(20, report.RowsChecked);
+        Assert.Equal(VerificationMode.Rolls, report.Mode);
+        Assert.Equal(Enumerable.Range(1, 20).Select(i => (i, 20)), progress);
     }
 
     [Fact]
@@ -377,7 +380,7 @@ public class CsvVerifierTests
             return page with { Barcodes = codes };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Equal("lane 1: 20/20 barcodes contain Kolom_2, expected Kolom_1", report.Lanes[0].Summary);
@@ -393,7 +396,7 @@ public class CsvVerifierTests
         var csv = RealLike();
         var shown = 0;
         var withStatic = new HashSet<int>();
-        foreach (var r in Enumerable.Range(2, 10).Concat(Enumerable.Range(31, 10)))
+        foreach (var r in RealLikeCheckedRows)
             if (shown++ < 15) withStatic.Add(r); // static on 15 of the 20 checked rows
         var pages = new FakePages(40, (p, _) =>
         {
@@ -402,7 +405,7 @@ public class CsvVerifierTests
             return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode("8712345678906", "EAN_13", 320)).ToList() };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
         Assert.Equal(new[] { "8712345678906" }, report.StaticBarcodes);
@@ -418,7 +421,7 @@ public class CsvVerifierTests
             return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode("8712345678906", "EAN_13", 320)).ToList() };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.StartsWith("Blocked: ", report.Headline);
@@ -431,7 +434,7 @@ public class CsvVerifierTests
         var csv = Csv(10, 2, (_, _) => true);
         var pages = new FakePages(10, (p, _) => Page(p, 2, barcode: _ => null, text: _ => null));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.NotChecked, report.Outcome);
         Assert.Equal("No visible barcodes to check: every checked row is covered", report.Headline);
@@ -446,7 +449,7 @@ public class CsvVerifierTests
         var pages = new FakePages(40, (p, _) => Page(p, 3,
             barcode: k => p == 40 && k == 2 ? V(p, 3) : V(p, k), text: _ => null));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Equal(20, report.Examples.Count);
@@ -461,7 +464,7 @@ public class CsvVerifierTests
         var csv = RealLike();
         var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: k => k == 3 ? null : V(p, k), text: _ => null));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.All(report.Examples, e => Assert.Equal("not-read", e.Kind));
@@ -484,9 +487,9 @@ public class CsvVerifierTests
 
         var progress1 = new List<(int, int)>();
         var progress4 = new List<(int, int)>();
-        var seq = CsvVerifier.Verify(csv, open, VerificationMode.Full, Options, (d, t) => progress1.Add((d, t)), 1);
-        var par = CsvVerifier.Verify(csv, open, VerificationMode.Full, Options, (d, t) => { lock (progress4) progress4.Add((d, t)); }, 4);
-        var single = CsvVerifier.Verify(csv, new FakePages(200, Read), VerificationMode.Full, Options);
+        var seq = CsvVerifier.Verify(csv, open, VerificationMode.Rolls, Options, (d, t) => progress1.Add((d, t)), 1);
+        var par = CsvVerifier.Verify(csv, open, VerificationMode.Rolls, Options, (d, t) => { lock (progress4) progress4.Add((d, t)); }, 4);
+        var single = CsvVerifier.Verify(csv, new FakePages(200, Read), VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, seq.Outcome);
         foreach (var other in new[] { par, single })
@@ -498,8 +501,9 @@ public class CsvVerifierTests
             Assert.Equal(seq.Examples, other.Examples);
             Assert.Equal(seq.StaticBarcodes, other.StaticBarcodes);
         }
-        Assert.Equal(Enumerable.Range(1, 199).Select(i => (i, 199)), progress1);
-        Assert.Equal(Enumerable.Range(1, 199).Select(i => (i, 199)), progress4);
+        var total = seq.RowsChecked;
+        Assert.Equal(Enumerable.Range(1, total).Select(i => (i, total)), progress1);
+        Assert.Equal(Enumerable.Range(1, total).Select(i => (i, total)), progress4);
         Assert.True(opened.Count > 2);
         Assert.All(opened, f => Assert.True(f.Disposed));
     }
@@ -516,7 +520,7 @@ public class CsvVerifierTests
             return page with { Text = page.Text.Concat(noise).ToList() };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
     }
@@ -535,9 +539,9 @@ public class CsvVerifierTests
     public void MisreadInSymbologyTheJobDoesNotUse_IsIgnoredAndCounted()
     {
         var csv = RealLike();
-        var pages = WithStray(40, p => p is 2 or 7, "32732238", "EAN_8", 130);
+        var pages = WithStray(40, p => p is 2 or 3, "32732238", "EAN_8", 130);
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
         Assert.Equal("lane 1: 20/20 OK", report.Lanes[0].Summary);
@@ -552,9 +556,9 @@ public class CsvVerifierTests
     public void NonCsvValueInTheJobsOwnSymbology_StillBlocks()
     {
         var csv = RealLike();
-        var pages = WithStray(40, p => p is 2 or 7, "32732238", "Code128", 130);
+        var pages = WithStray(40, p => p is 2 or 3, "32732238", "Code128", 130);
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Equal(2, report.Lanes[0].Wrong);
@@ -571,7 +575,7 @@ public class CsvVerifierTests
             return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode(V(p, 2), "EAN_8", 130)).ToList() };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.Equal("lane 1: 20/20 barcodes contain Kolom_2, expected Kolom_1", report.Lanes[0].Summary);
@@ -588,7 +592,7 @@ public class CsvVerifierTests
             return page with { Barcodes = page.Barcodes.Select(b => b with { Value = "9" + b.Value, Format = "EAN_8" }).ToList() };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.All(report.Lanes, l => Assert.Equal(20, l.Wrong));
@@ -609,7 +613,7 @@ public class CsvVerifierTests
                 : page;
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
         Assert.Equal("lane 3: 20/20 OK", report.Lanes[2].Summary);
@@ -636,7 +640,7 @@ public class CsvVerifierTests
             return Page(p, 3) with { Barcodes = codes };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.All(report.Lanes, l => Assert.Equal(20, l.Wrong));
@@ -651,7 +655,7 @@ public class CsvVerifierTests
     public void OtherSymbologyInALane_IgnoredOnlyWhenSporadic(int rowsWithIt, VerificationOutcome expected)
     {
         var csv = RealLike();
-        var checkedRows = Enumerable.Range(2, 10).Concat(Enumerable.Range(31, 10)).ToList();
+        var checkedRows = RealLikeCheckedRows.ToList();
         var on = checkedRows.Take(rowsWithIt).ToHashSet();
         // A different value per row (one value on half the rows would be static artwork, a separate rule).
         var pages = new FakePages(40, (p, _) =>
@@ -661,7 +665,7 @@ public class CsvVerifierTests
             return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode($"327322{p:D2}", "EAN_8", 130)).ToList() };
         });
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(expected, report.Outcome);
         Assert.Equal(expected == VerificationOutcome.Passed ? rowsWithIt : 0, report.IgnoredMisreads);
@@ -677,7 +681,7 @@ public class CsvVerifierTests
         var csv = VerificationCsv.Load(path);
         var pages = new FakePages(3, (p, _) => Page(p, 1));
 
-        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Full, Options);
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(3, report.CsvRows);
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);

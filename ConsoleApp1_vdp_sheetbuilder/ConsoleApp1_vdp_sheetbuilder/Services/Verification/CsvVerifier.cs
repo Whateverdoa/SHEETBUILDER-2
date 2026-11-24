@@ -46,7 +46,7 @@ public static class CsvVerifier
         if (csv.RowCount != pdfPages)
             return Report(VerificationOutcome.Blocked, $"{NotBelong}: {csv.RowCount} rows, {pdfPages} pages", 0, null, null);
 
-        var rows = RowSelector.Select(csv, mode, options.QuickRows, covering);
+        var rows = RowSelector.Select(csv, mode, options).Rows;
         if (rows.Count == 0)
             return Report(VerificationOutcome.NotChecked,
                 "No visible barcodes to check: every checked row is covered", 0, null, null);

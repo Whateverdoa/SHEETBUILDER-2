@@ -1,16 +1,23 @@
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
+public enum RowSelectionKind { RollBoundaries, FirstAndLast }
+
+/// <summary>Rows to verify (1-based, ascending, no duplicates) and which selection produced them.</summary>
+public sealed record RowSelection(IReadOnlyList<int> Rows, RowSelectionKind Kind);
+
 public static class RowSelector
 {
     /// <summary>
-    /// Returns 1-based row numbers to verify. Rows where every lane is covered are skipped.
-    /// Quick = first N + last N such rows (no duplicates); Full = all; Off = none.
+    /// Rolls (also for legacy Quick/Full): per lane the first and last RollBoundaryRows rows of every production
+    /// roll, plus the first and last RollBoundaryRows label rows of the job. Without roll structure: first and
+    /// last FallbackRows rows that have an uncovered lane. Off: nothing.
     /// </summary>
-    public static IReadOnlyList<int> Select(
-        VerificationCsv csv, VerificationMode mode, int quickRows, IReadOnlyCollection<string> covering)
+    public static RowSelection Select(VerificationCsv csv, VerificationMode mode, VerificationOptions options)
     {
-        if (mode == VerificationMode.Off) return Array.Empty<int>();
+        if (VerificationModes.Normalize(mode) == VerificationMode.Off)
+            return new RowSelection(Array.Empty<int>(), RowSelectionKind.FirstAndLast);
 
+        var covering = options.CoveringBackgrounds;
         var candidates = new List<int>();
         for (var row = 1; row <= csv.RowCount; row++)
         {
@@ -20,10 +27,32 @@ public static class RowSelector
             }
         }
 
-        if (mode == VerificationMode.Full) return candidates;
+        var structure = RollStructure.Analyse(csv, covering);
+        if (!structure.HasRolls)
+        {
+            var f = Math.Max(0, options.FallbackRows);
+            var rows = candidates.Count <= 2 * f
+                ? candidates
+                : candidates.Take(f).Concat(candidates.Skip(candidates.Count - f)).ToList();
+            return new RowSelection(rows, RowSelectionKind.FirstAndLast);
+        }
 
-        var n = Math.Max(0, quickRows);
-        if (candidates.Count <= 2 * n) return candidates;
-        return candidates.Take(n).Concat(candidates.Skip(candidates.Count - n)).ToList();
+        var n = Math.Max(0, options.RollBoundaryRows);
+        var selected = new SortedSet<int>();
+        foreach (var r in candidates.Take(n)) selected.Add(r);
+        foreach (var r in candidates.Skip(Math.Max(0, candidates.Count - n))) selected.Add(r);
+        for (var lane = 1; lane <= csv.LaneCount; lane++)
+        {
+            foreach (var roll in structure.Rolls(lane))
+            {
+                var len = roll.LastRow - roll.FirstRow + 1;
+                for (var i = 0; i < Math.Min(n, len); i++)
+                {
+                    selected.Add(roll.FirstRow + i);
+                    selected.Add(roll.LastRow - i);
+                }
+            }
+        }
+        return new RowSelection(selected.ToList(), RowSelectionKind.RollBoundaries);
     }
 }

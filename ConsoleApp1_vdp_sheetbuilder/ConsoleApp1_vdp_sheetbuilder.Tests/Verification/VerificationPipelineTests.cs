@@ -281,7 +281,7 @@ public sealed class VerificationPipelineTests : IDisposable
         Assert.Equal("Completed", end.Stage);
         Assert.False(end.Result!.DownloadLocked);
         Assert.Equal(VerificationOutcome.Passed, end.Result.Verification!.Outcome);
-        Assert.Equal(VerificationMode.Quick, end.Result.Verification.Mode);
+        Assert.Equal(VerificationMode.Rolls, end.Result.Verification.Mode);
         Assert.Equal(Pages, end.Result.Verification.RowsChecked);
         Assert.Equal("Passed", (await Stored(app, start.JobId!))!.Outcome);
     }
@@ -328,7 +328,7 @@ public sealed class VerificationPipelineTests : IDisposable
         var source = MatchingPdf();
 
         var result = await Service(factory, new MemoryStore())
-            .ProcessPdfWithProgressFromPath(source, "J1_vdp1.pdf", 0, "Norm", jobId, progress, csv, VerificationMode.Quick);
+            .ProcessPdfWithProgressFromPath(source, "J1_vdp1.pdf", 0, "Norm", jobId, progress, csv, VerificationMode.Rolls);
 
         Assert.True(result.Success, result.Message);
         Assert.NotEmpty(factory.SourceExistedOnOpen);
@@ -344,7 +344,7 @@ public sealed class VerificationPipelineTests : IDisposable
         var jobId = progress.CreateJob();
 
         await Service(new PdfPageInspectorFactory(), new MemoryStore())
-            .ProcessPdfWithProgressFromPath(MatchingPdf(), "J1_vdp1.pdf", 0, "Norm", jobId, progress, csv, VerificationMode.Full);
+            .ProcessPdfWithProgressFromPath(MatchingPdf(), "J1_vdp1.pdf", 0, "Norm", jobId, progress, csv, VerificationMode.Rolls);
 
         Assert.Contains(ProcessingStage.Verifying, progress.Stages);
         var verifying = progress.Updates.Where(u => u.Stage == "Verifying" && u.PercentageComplete > 0).ToList();
@@ -363,7 +363,7 @@ public sealed class VerificationPipelineTests : IDisposable
         var jobId = progress.CreateJob();
 
         var result = await Service(new PdfPageInspectorFactory(), store)
-            .ProcessPdfWithProgressFromPath(MatchingPdf(), "J1_vdp1.pdf", 0, "Norm", jobId, progress, bad, VerificationMode.Quick);
+            .ProcessPdfWithProgressFromPath(MatchingPdf(), "J1_vdp1.pdf", 0, "Norm", jobId, progress, bad, VerificationMode.Rolls);
 
         Assert.True(result.Success);
         Assert.True(result.DownloadLocked);
@@ -375,11 +375,11 @@ public sealed class VerificationPipelineTests : IDisposable
     [Fact]
     public void Fingerprint_DiffersByCsvAndMode()
     {
-        var a = UploadFingerprint.From("x.pdf", 10, 0, "Norm", "/c/a.csv", VerificationMode.Quick);
-        var sameAgain = UploadFingerprint.From("x.pdf", 10, 0, "Norm", "/c/a.csv", VerificationMode.Quick);
-        var otherCsv = UploadFingerprint.From("x.pdf", 10, 0, "Norm", "/c/b.csv", VerificationMode.Quick);
-        var otherMode = UploadFingerprint.From("x.pdf", 10, 0, "Norm", "/c/a.csv", VerificationMode.Full);
-        var noCsv = UploadFingerprint.From("x.pdf", 10, 0, "Norm", null, VerificationMode.Quick);
+        var a = UploadFingerprint.From("x.pdf", 10, 0, "Norm", "/c/a.csv", VerificationMode.Rolls);
+        var sameAgain = UploadFingerprint.From("x.pdf", 10, 0, "Norm", "/c/a.csv", VerificationMode.Rolls);
+        var otherCsv = UploadFingerprint.From("x.pdf", 10, 0, "Norm", "/c/b.csv", VerificationMode.Rolls);
+        var otherMode = UploadFingerprint.From("x.pdf", 10, 0, "Norm", "/c/a.csv", VerificationMode.Off);
+        var noCsv = UploadFingerprint.From("x.pdf", 10, 0, "Norm", null, VerificationMode.Rolls);
 
         Assert.Equal(a.ToDeterministicKey(), sameAgain.ToDeterministicKey());
         Assert.NotEqual(a.ToDeterministicKey(), otherCsv.ToDeterministicKey());
@@ -488,7 +488,7 @@ public sealed class VerificationPipelineTests : IDisposable
         var output = Path.Combine(_work, "J1_vdp1_A0_NORM.pdf");
 
         var result = await Service(new PdfPageInspectorFactory(), new ThrowingStore())
-            .ProcessPdfWithProgressFromPath(source, "J1_vdp1.pdf", 0, "Norm", jobId, progress, csv, VerificationMode.Quick);
+            .ProcessPdfWithProgressFromPath(source, "J1_vdp1.pdf", 0, "Norm", jobId, progress, csv, VerificationMode.Rolls);
 
         Assert.False(result.Success);
         Assert.Null(result.DownloadUrl);

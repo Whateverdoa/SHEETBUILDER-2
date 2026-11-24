@@ -21,6 +21,7 @@ public sealed class VerificationCsv
 
     public string Value(int row, int lane) => Cell(row, lane, 0);
     public string Background(int row, int lane) => Cell(row, lane, 1);
+    public string Description(int row, int lane) => Cell(row, lane, 2);
 
     public bool IsCovered(int row, int lane, IReadOnlyCollection<string> covering)
     {

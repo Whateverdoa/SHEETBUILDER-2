@@ -1,15 +1,33 @@
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
 [System.Text.Json.Serialization.JsonConverter(typeof(System.Text.Json.Serialization.JsonStringEnumConverter))]
-public enum VerificationMode { Off, Quick, Full }
+public enum VerificationMode
+{
+    Off,
+    Rolls,
+    /// <summary>Legacy value kept so old JSON, database rows, config and form posts still parse; read as Rolls.</summary>
+    Quick,
+    /// <summary>Legacy value kept so old JSON, database rows, config and form posts still parse; read as Rolls.</summary>
+    Full
+}
+
+public static class VerificationModes
+{
+    /// <summary>Maps the legacy Quick/Full values to Rolls; Off and Rolls are unchanged.</summary>
+    public static VerificationMode Normalize(VerificationMode mode) =>
+        mode is VerificationMode.Quick or VerificationMode.Full ? VerificationMode.Rolls : mode;
+}
 
 /// <summary>Options for CSV barcode verification (config section "Verification").</summary>
 public class VerificationOptions
 {
-    public VerificationMode DefaultMode { get; set; } = VerificationMode.Quick;
+    public VerificationMode DefaultMode { get; set; } = VerificationMode.Rolls;
     public string CermRoot { get; set; } = "/Volumes/Cerm/VDP";
     public string[] CoveringBackgrounds { get; set; } = new[] { "stans.pdf" };
-    public int QuickRows { get; set; } = 10;
+    /// <summary>Rows checked at each end of every production roll (and of the whole job).</summary>
+    public int RollBoundaryRows { get; set; } = 5;
+    /// <summary>First/last rows checked when the CSV has no roll structure.</summary>
+    public int FallbackRows { get; set; } = 10;
     public int LookupTimeoutSeconds { get; set; } = 3;
     /// <summary>Max wait for a miss-triggered job-folder index refresh (a full Cerm scan takes ~10 s).</summary>
     public int IndexRefreshWaitSeconds { get; set; } = 20;
