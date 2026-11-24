@@ -20,7 +20,7 @@ import toast from 'react-hot-toast'
 const processingSchema = z.object({
   rotationAngle: z.number().min(0).max(360),
   order: z.enum(['Norm', 'Rev']),
-  verificationMode: z.enum(['Off', 'Quick', 'Full']),
+  verificationMode: z.enum(['Off', 'Rolls']),
 })
 
 type ProcessingFormData = z.infer<typeof processingSchema>
@@ -80,7 +80,7 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
     defaultValues: {
       rotationAngle: 180,
       order: 'Rev',
-      verificationMode: 'Quick',
+      verificationMode: 'Rolls',
     },
   })
 
@@ -356,9 +356,8 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
   ]
 
   const verificationOptions = [
-    { value: 'Quick', label: 'Quick (first and last 10 rows)' },
-    { value: 'Full', label: 'Full (every row)' },
-    { value: 'Off', label: 'Off (do not check)' },
+    { value: 'Rolls', label: 'Roll starts and ends' },
+    { value: 'Off', label: 'Off' },
   ]
 
   const isProcessing = isPending || uploadProgress > 0
@@ -475,7 +474,7 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
                 •{' '}
                 {watchedValues.verificationMode === 'Off'
                   ? 'Barcodes will not be checked against the CSV'
-                  : `Barcodes will be checked against each file's CSV (${watchedValues.verificationMode.toLowerCase()} check); files without a CSV are not checked`}
+                  : `Barcodes will be checked against each file's CSV (roll starts and ends); files without a CSV are not checked`}
               </p>
             </div>
           </div>

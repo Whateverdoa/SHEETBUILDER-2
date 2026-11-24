@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import { Download, CheckCircle, Clock, FileText, ArrowRight, ShieldAlert } from 'lucide-react'
 import { Card, CardContent, Button } from '../ui'
-import { OverrideForm, VerificationPanel } from './VerificationPanel'
-import type { PdfProcessingResponse } from '../../types'
+import { FixedBarcodeConfirmForm, OverrideForm, VerificationPanel } from './VerificationPanel'
+import type { ConfirmFixedResponse, PdfProcessingResponse } from '../../types'
 import { formatDuration, formatRelativeTime } from '../../utils'
 import { useDownloadFile } from '../../services'
 import toast from 'react-hot-toast'
@@ -21,6 +21,8 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
   const { mutate: downloadFile, isPending: isDownloading } = useDownloadFile()
   // Set once the operator overrides a blocked job; the backend then hands out the job's download URL.
   const [unlockedUrl, setUnlockedUrl] = useState<string | null>(null)
+  // The report returned by a fixed-barcode confirmation replaces the one the job finished with.
+  const [report, setReport] = useState(result.verification)
   const locked = result.downloadLocked === true && !unlockedUrl
   const downloadUrl = unlockedUrl ?? result.downloadUrl ?? null
   const blocked = result.success && locked
@@ -42,6 +44,17 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
   }
 
   const handleDownload = () => startDownload(locked ? null : downloadUrl)
+
+  const hasUnconfirmedFixed = (report?.fixedBarcodes ?? []).some(f => !f.confirmedBy)
+
+  const handleConfirmed = (confirmed: ConfirmFixedResponse) => {
+    if (confirmed.verification) setReport(confirmed.verification)
+    if (!confirmed.released) return
+    const url = confirmed.downloadUrl ?? result.downloadUrl ?? `/api/pdf/jobs/${result.jobId}/download`
+    setUnlockedUrl(url)
+    toast.success('Fixed barcode confirmed: download unlocked')
+    startDownload(url)
+  }
 
   const handleOverridden = (url: string) => {
     setUnlockedUrl(url)
@@ -104,7 +117,10 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
                     </div>
                   </div>
 
-                  <VerificationPanel verification={result.verification} />
+                  <VerificationPanel verification={report} />
+                  {blocked && hasUnconfirmedFixed && (
+                    <FixedBarcodeConfirmForm jobId={result.jobId} onConfirmed={handleConfirmed} />
+                  )}
                   {blocked && <OverrideForm jobId={result.jobId} onOverridden={handleOverridden} />}
                 </div>
               ) : (

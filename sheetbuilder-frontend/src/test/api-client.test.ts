@@ -384,6 +384,20 @@ describe('ApiClient Upload', () => {
       expect(result.downloadUrl).toBe('/api/pdf/jobs/job-1/download')
     })
 
+    it('confirmFixedBarcodes posts name and reason only', async () => {
+      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue(
+        jsonResponse({ success: true, released: false, downloadLocked: true, downloadUrl: null, verification: {} })
+      )
+
+      const result = await apiClient.confirmFixedBarcodes('job-1', 'Mike', 'Logo barcode on every label')
+
+      const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit]
+      expect(url).toBe('http://localhost:5000/api/verification/job-1/confirm-fixed')
+      expect(init.method).toBe('POST')
+      expect(JSON.parse(init.body as string)).toEqual({ name: 'Mike', reason: 'Logo barcode on every label' })
+      expect(result.released).toBe(false)
+    })
+
     it('overrideVerification rejects with the backend message on 409', async () => {
       vi.spyOn(global, 'fetch').mockResolvedValue(
         jsonResponse({ message: 'This job has already been overridden.' }, 409)
@@ -396,7 +410,7 @@ describe('ApiClient Upload', () => {
     })
 
     it('appends csvPath and verificationMode to the upload form data', async () => {
-      const request = createRequest({ csvPath: 'Klant/F/job/csv/x VDP_1.csv', verificationMode: 'Full' })
+      const request = createRequest({ csvPath: 'Klant/F/job/csv/x VDP_1.csv', verificationMode: 'Rolls' })
       const startSpy = vi
         .spyOn(internalClient, 'startProgressUpload')
         .mockResolvedValue({ success: true, jobId: 'job-1', result: blockedResult } as StartProcessingResponse)
@@ -405,12 +419,12 @@ describe('ApiClient Upload', () => {
 
       const formData = startSpy.mock.calls[0][1]
       expect(formData.get('csvPath')).toBe('Klant/F/job/csv/x VDP_1.csv')
-      expect(formData.get('verificationMode')).toBe('Full')
+      expect(formData.get('verificationMode')).toBe('Rolls')
       expect(formData.get('rotationAngle')).toBe('180')
     })
 
     it('omits csvPath when no CSV was chosen but still sends the mode', async () => {
-      const request = createRequest({ verificationMode: 'Quick' })
+      const request = createRequest({ verificationMode: 'Rolls' })
       const startSpy = vi
         .spyOn(internalClient, 'startProgressUpload')
         .mockResolvedValue({ success: true, jobId: 'job-1', result: blockedResult } as StartProcessingResponse)
@@ -419,14 +433,14 @@ describe('ApiClient Upload', () => {
 
       const formData = startSpy.mock.calls[0][1]
       expect(formData.has('csvPath')).toBe(false)
-      expect(formData.get('verificationMode')).toBe('Quick')
+      expect(formData.get('verificationMode')).toBe('Rolls')
     })
 
     it('fingerprint differs by CSV and mode, so a resumed job is never one with another check', () => {
-      const base = internalClient.computeFingerprint(createRequest({ verificationMode: 'Quick' }))
-      expect(internalClient.computeFingerprint(createRequest({ verificationMode: 'Full' }))).not.toBe(base)
+      const base = internalClient.computeFingerprint(createRequest({ verificationMode: 'Off' }))
+      expect(internalClient.computeFingerprint(createRequest({ verificationMode: 'Rolls' }))).not.toBe(base)
       expect(
-        internalClient.computeFingerprint(createRequest({ verificationMode: 'Quick', csvPath: 'a/b.csv' }))
+        internalClient.computeFingerprint(createRequest({ verificationMode: 'Rolls', csvPath: 'a/b.csv' }))
       ).not.toBe(base)
     })
 
@@ -499,7 +513,7 @@ describe('ApiClient Upload', () => {
     })
 
     it('resumes a persisted job that ended VerificationFailed without waiting', async () => {
-      const request = createRequest({ verificationMode: 'Quick' })
+      const request = createRequest({ verificationMode: 'Rolls' })
       const fingerprint = internalClient.computeFingerprint(request)
       window.localStorage.setItem(
         `sheetbuilder:job:${fingerprint}`,

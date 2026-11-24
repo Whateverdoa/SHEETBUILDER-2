@@ -10,6 +10,7 @@ import type {
   CsvLookupResult,
   CermEntry,
   OverrideVerificationResponse,
+  ConfirmFixedResponse,
 } from '../types'
 
 export class ApiError extends Error {
@@ -187,6 +188,14 @@ export class ApiClient {
     return this.post<OverrideVerificationResponse>(
       `/api/verification/${encodeURIComponent(jobId)}/override`,
       { reason }
+    )
+  }
+
+  /** Confirms the extra barcodes of a blocked job as fixed artwork (name >= 2, reason >= 10 trimmed characters). */
+  async confirmFixedBarcodes(jobId: string, name: string, reason: string): Promise<ConfirmFixedResponse> {
+    return this.post<ConfirmFixedResponse>(
+      `/api/verification/${encodeURIComponent(jobId)}/confirm-fixed`,
+      { name, reason }
     )
   }
 

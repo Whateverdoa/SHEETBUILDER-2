@@ -2,7 +2,8 @@ import { useState, type FormEvent } from 'react'
 import { AlertTriangle, CircleSlash, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { Button } from '../ui'
 import { apiClient } from '../../services'
-import type { VerificationOutcome, VerificationReport } from '../../types'
+import { ApiError } from '../../services/api-client'
+import type { ConfirmFixedResponse, VerificationOutcome, VerificationReport } from '../../types'
 import { cn } from '../../utils'
 
 const MAX_EXAMPLES = 20
@@ -79,7 +80,49 @@ export function VerificationPanel({ verification, className }: VerificationPanel
         <p className="text-xs text-slate-600 dark:text-slate-400">
           {verification.mode} check · {verification.rowsChecked} of {verification.csvRows} CSV rows checked ·{' '}
           {verification.pdfPages} PDF pages
+          {verification.selection === 'FirstAndLast' && ' (no roll structure: first and last 10 rows)'}
         </p>
+      )}
+
+      {(verification?.rollProblems ?? []).length > 0 && (
+        <ul className="space-y-0.5 text-xs" data-testid="roll-problems">
+          {verification!.rollProblems!.map((text, i) => (
+            <li key={i} className="text-red-700 dark:text-red-400">{text}</li>
+          ))}
+        </ul>
+      )}
+
+      {(verification?.rollWarnings ?? []).length > 0 && (
+        <ul className="space-y-0.5 text-xs" data-testid="roll-warnings">
+          {verification!.rollWarnings!.map((text, i) => (
+            <li key={i} className="text-amber-800 dark:text-amber-300">{text}</li>
+          ))}
+        </ul>
+      )}
+
+      {(verification?.fixedBarcodes ?? []).length > 0 && (
+        <ul className="space-y-0.5 text-xs" data-testid="fixed-barcodes">
+          {verification!.fixedBarcodes!.map((finding, i) => (
+            <li
+              key={i}
+              className={
+                finding.confirmedBy
+                  ? 'text-slate-600 dark:text-slate-400'
+                  : 'text-red-700 dark:text-red-400'
+              }
+            >
+              {finding.message}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {(verification?.notes ?? []).length > 0 && (
+        <ul className="space-y-0.5 text-xs" data-testid="verification-notes">
+          {verification!.notes!.map((text, i) => (
+            <li key={i} className="text-slate-600 dark:text-slate-400">{text}</li>
+          ))}
+        </ul>
       )}
 
       {verification?.csvPath && (
@@ -215,6 +258,95 @@ export function OverrideForm({ jobId, onOverridden }: OverrideFormProps) {
         </span>
         <Button type="submit" variant="destructive" size="sm" disabled={!canSubmit} loading={submitting}>
           Download anyway
+        </Button>
+      </div>
+      {error && (
+        <p role="alert" className="text-xs text-red-700 dark:text-red-400">
+          {error}
+        </p>
+      )}
+    </form>
+  )
+}
+
+export const MIN_CONFIRM_NAME = 2
+
+interface FixedBarcodeConfirmFormProps {
+  jobId?: string
+  onConfirmed: (result: ConfirmFixedResponse) => void
+}
+
+/** "This is fixed artwork" for a blocked job with extra barcodes: needs a name and a reason, stored per customer/format. */
+export function FixedBarcodeConfirmForm({ jobId, onConfirmed }: FixedBarcodeConfirmFormProps) {
+  const [name, setName] = useState('')
+  const [reason, setReason] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const trimmedName = name.trim()
+  const trimmedReason = reason.trim()
+  const canSubmit =
+    trimmedName.length >= MIN_CONFIRM_NAME && trimmedReason.length >= MIN_OVERRIDE_REASON && !submitting && !!jobId
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (!canSubmit || !jobId) return
+
+    setSubmitting(true)
+    setError(null)
+    try {
+      onConfirmed(await apiClient.confirmFixedBarcodes(jobId, trimmedName, trimmedReason))
+    } catch (err) {
+      setSubmitting(false)
+      // The job was already released (the server's status can lag behind): treat it as confirmed, not as an error.
+      if (err instanceof ApiError && err.status === 409 && err.message === 'This job is not blocked.') {
+        // No fresh report comes back in this case; the caller keeps the one it has.
+        onConfirmed({
+          success: true,
+          released: true,
+          downloadLocked: false,
+          downloadUrl: null,
+          verification: undefined as unknown as VerificationReport,
+        })
+        return
+      }
+      setError(err instanceof Error && err.message ? err.message : 'The confirmation could not be saved.')
+    }
+  }
+
+  if (!jobId) return null
+
+  return (
+    <form onSubmit={handleSubmit} className="mt-3 space-y-2">
+      <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+        Is the extra barcode fixed artwork on every label?
+      </p>
+      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300" htmlFor={`confirm-name-${jobId}`}>
+        Name
+      </label>
+      <input
+        id={`confirm-name-${jobId}`}
+        value={name}
+        onChange={event => setName(event.target.value)}
+        disabled={submitting}
+        className="input w-full text-sm"
+      />
+      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300" htmlFor={`confirm-reason-${jobId}`}>
+        Reason
+      </label>
+      <textarea
+        id={`confirm-reason-${jobId}`}
+        value={reason}
+        onChange={event => setReason(event.target.value)}
+        rows={2}
+        disabled={submitting}
+        className="input w-full text-sm"
+      />
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs text-slate-500 dark:text-slate-400">
+          Name at least {MIN_CONFIRM_NAME} and reason at least {MIN_OVERRIDE_REASON} characters; remembered for this customer and format.
+        </span>
+        <Button type="submit" variant="destructive" size="sm" disabled={!canSubmit} loading={submitting}>
+          This is fixed artwork
         </Button>
       </div>
       {error && (

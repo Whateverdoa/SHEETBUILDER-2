@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { apiClient, ApiError } from '../services/api-client'
 import { ProcessingForm } from '../components/features/ProcessingForm'
 import { ProcessingResults } from '../components/features/ProcessingResults'
-import { VerificationPanel } from '../components/features/VerificationPanel'
+import { VerificationPanel, FixedBarcodeConfirmForm } from '../components/features/VerificationPanel'
 import type {
   CermEntry,
   CsvLookupResult,
@@ -25,7 +25,7 @@ const renderWithClient = (ui: ReactElement) => {
 const report = (overrides: Partial<VerificationReport> = {}): VerificationReport => ({
   outcome: 'Passed',
   headline: 'All checked rows match the CSV',
-  mode: 'Quick',
+  mode: 'Rolls',
   csvRows: 40,
   pdfPages: 40,
   rowsChecked: 20,
@@ -305,8 +305,8 @@ describe('ProcessingForm CSV lookup', () => {
     expect(await screen.findByText('CSV: Klant/F/A17291 job/csv/A17291 VDP_2.csv')).toBeInTheDocument()
     expect(screen.queryByTestId('csv-picker')).not.toBeInTheDocument()
 
-    // default mode is Quick
-    expect(screen.getByLabelText('CSV check')).toHaveValue('Quick')
+    // default mode is Rolls
+    expect(screen.getByLabelText('CSV check')).toHaveValue('Rolls')
 
     await user.click(screen.getByRole('button', { name: /process 2 files/i }))
 
@@ -314,15 +314,15 @@ describe('ProcessingForm CSV lookup', () => {
     const requests = processSpy.mock.calls.map(call => call[0])
     expect(requests[0]).toMatchObject({
       csvPath: found.csvPath,
-      verificationMode: 'Quick',
+      verificationMode: 'Rolls',
     })
     expect(requests[1]).toMatchObject({
       csvPath: 'Klant/F/A17291 job/csv/A17291 VDP_2.csv',
-      verificationMode: 'Quick',
+      verificationMode: 'Rolls',
     })
   })
 
-  it('sends the chosen mode and no csvPath for a file without a CSV', async () => {
+  it('sends the default Rolls mode and no csvPath for a file without a CSV', async () => {
     const user = userEvent.setup()
     vi.spyOn(apiClient, 'locateCsv').mockResolvedValue(notFound)
     const processSpy = vi.spyOn(apiClient, 'processPdf').mockResolvedValue(
@@ -334,12 +334,11 @@ describe('ProcessingForm CSV lookup', () => {
     await addFiles(user, container, [pdf('A17291 vdp2.pdf')])
     await screen.findByRole('button', { name: 'Choose CSV on Cerm' })
 
-    await user.selectOptions(screen.getByLabelText('CSV check'), 'Full')
     await user.click(screen.getByRole('button', { name: /process pdf/i }))
 
     await waitFor(() => expect(onComplete).toHaveBeenCalled())
     const request = processSpy.mock.calls[0][0]
-    expect(request.verificationMode).toBe('Full')
+    expect(request.verificationMode).toBe('Rolls')
     expect(request.csvPath).toBeUndefined()
   })
 
@@ -362,5 +361,144 @@ describe('ProcessingForm CSV lookup', () => {
     const request = processSpy.mock.calls[0][0]
     expect(request.verificationMode).toBe('Off')
     expect(request.csvPath).toBeUndefined()
+  })
+})
+
+describe('ProcessingForm modes', () => {
+  it('offers exactly Off and "Roll starts and ends", default Rolls', async () => {
+    vi.spyOn(apiClient, 'locateCsv').mockResolvedValue({
+      status: 'not-found', csvPath: null, candidates: [], nearestFolder: null, message: '',
+    })
+    const user = userEvent.setup()
+    const { container } = renderWithClient(<ProcessingForm onProcessingComplete={vi.fn()} />)
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement
+    await user.upload(input, new File(['x'], 'A1 vdp.pdf', { type: 'application/pdf' }))
+    const select = await screen.findByLabelText('CSV check')
+    const options = within(select).getAllByRole('option').map(o => [o.getAttribute('value'), o.textContent])
+    expect(options).toEqual([
+      ['Rolls', 'Roll starts and ends'],
+      ['Off', 'Off'],
+    ])
+    expect(select).toHaveValue('Rolls')
+  })
+})
+
+describe('VerificationPanel roll report', () => {
+  it('shows the Rolls mode line', () => {
+    renderWithClient(
+      <VerificationPanel verification={report({ mode: 'Rolls', rowsChecked: 131, csvRows: 12034, pdfPages: 12034 })} />
+    )
+    expect(screen.getByText('Rolls check · 131 of 12034 CSV rows checked · 12034 PDF pages')).toBeInTheDocument()
+  })
+
+  it('adds the fallback note for FirstAndLast', () => {
+    renderWithClient(<VerificationPanel verification={report({ selection: 'FirstAndLast' })} />)
+    expect(screen.getByText(/\(no roll structure: first and last 10 rows\)/)).toBeInTheDocument()
+  })
+
+  it('renders legacy Quick mode as stored', () => {
+    renderWithClient(<VerificationPanel verification={report({ mode: 'Quick' })} />)
+    expect(screen.getByText(/^Quick check · /)).toBeInTheDocument()
+  })
+
+  it('lists roll problems in red, warnings in amber and notes in slate', () => {
+    renderWithClient(
+      <VerificationPanel
+        verification={report({
+          outcome: 'Blocked',
+          rollProblems: ['lane 1 roll 2: roll text says A - B, CSV roll runs C - D'],
+          rollWarnings: ['lane 2 roll 1 (rows 1–5): no roll text'],
+          notes: ['fixed barcode CODE_128 \'X\' confirmed by Mike on 2026-11-24'],
+        })}
+      />
+    )
+    expect(screen.getByText('lane 1 roll 2: roll text says A - B, CSV roll runs C - D').className).toMatch(/red/)
+    expect(screen.getByText('lane 2 roll 1 (rows 1–5): no roll text').className).toMatch(/amber/)
+    expect(screen.getByText(/confirmed by Mike on 2026-11-24/).className).toMatch(/slate/)
+  })
+})
+
+describe('Fixed barcode confirmation', () => {
+  const finding = (over = {}) => ({
+    symbology: 'CODE_128', value: 'ORD5001', lanes: [2], rows: 131, confirmedBy: null, confirmedAt: null,
+    message: "extra barcode found in lane 2: CODE_128 'ORD5001', same on every label — is this fixed artwork?",
+    ...over,
+  })
+  const fixedBlocked = () =>
+    response({
+      jobId: 'job-1',
+      downloadUrl: undefined,
+      downloadLocked: true,
+      verification: report({ outcome: 'Blocked', headline: 'Blocked headline', fixedBarcodes: [finding()] }),
+    })
+
+  const fillForm = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.type(screen.getByLabelText('Name'), ' Mike ')
+    await user.type(screen.getByLabelText('Reason'), ' Logo barcode on every label ')
+  }
+
+  it('shows the finding and enables the form at name>=2 and reason>=10 trimmed', async () => {
+    const user = userEvent.setup()
+    const spy = vi.spyOn(apiClient, 'confirmFixedBarcodes').mockResolvedValue({
+      success: true, released: true, downloadLocked: false, downloadUrl: '/api/pdf/jobs/job-1/download',
+      verification: report({ outcome: 'Passed', headline: 'All good' }),
+    })
+    vi.spyOn(apiClient, 'downloadFile').mockResolvedValue()
+    renderWithClient(<ProcessingResults results={[fixedBlocked()]} />)
+
+    expect(screen.getByText(/is this fixed artwork\?/)).toBeInTheDocument()
+    const submit = screen.getByRole('button', { name: 'This is fixed artwork' })
+    expect(submit).toBeDisabled()
+    await user.type(screen.getByLabelText('Name'), 'M')
+    await user.type(screen.getByLabelText('Reason'), 'Logo barcode on every label')
+    expect(submit).toBeDisabled()
+    await user.clear(screen.getByLabelText('Name'))
+    await user.clear(screen.getByLabelText('Reason'))
+    await fillForm(user)
+    expect(submit).toBeEnabled()
+    await user.click(submit)
+
+    expect(spy).toHaveBeenCalledWith('job-1', 'Mike', 'Logo barcode on every label')
+    await waitFor(() => expect(screen.getByRole('button', { name: /^download$/i })).toBeEnabled())
+    expect(screen.getByTestId('verification-panel')).toHaveAttribute('data-outcome', 'Passed')
+  })
+
+  it('stays locked when other problems remain', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'confirmFixedBarcodes').mockResolvedValue({
+      success: true, released: false, downloadLocked: true, downloadUrl: null,
+      verification: report({
+        outcome: 'Blocked', headline: 'old headline',
+        fixedBarcodes: [finding({ confirmedBy: 'Mike', confirmedAt: '2026-11-24', message: "fixed barcode CODE_128 'ORD5001' confirmed by Mike on 2026-11-24" })],
+      }),
+    })
+    renderWithClient(<ProcessingResults results={[fixedBlocked()]} />)
+    await fillForm(user)
+    await user.click(screen.getByRole('button', { name: 'This is fixed artwork' }))
+
+    expect(await screen.findByText(/confirmed by Mike/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeDisabled()
+    expect(screen.getByPlaceholderText('Reason and your name')).toBeInTheDocument()
+  })
+
+  it('treats 409 "This job is not blocked." as released', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'confirmFixedBarcodes').mockRejectedValue(new ApiError('This job is not blocked.', 409))
+    vi.spyOn(apiClient, 'downloadFile').mockResolvedValue()
+    renderWithClient(<ProcessingResults results={[fixedBlocked()]} />)
+    await fillForm(user)
+    await user.click(screen.getByRole('button', { name: 'This is fixed artwork' }))
+
+    await waitFor(() => expect(screen.getByRole('button', { name: /^download$/i })).toBeEnabled())
+    expect(screen.queryByText('This job is not blocked.')).not.toBeInTheDocument()
+  })
+
+  it('shows other errors', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'confirmFixedBarcodes').mockRejectedValue(new ApiError('Name is too short.', 400))
+    renderWithClient(<FixedBarcodeConfirmForm jobId="job-1" onConfirmed={vi.fn()} />)
+    await fillForm(user)
+    await user.click(screen.getByRole('button', { name: 'This is fixed artwork' }))
+    expect(await screen.findByText('Name is too short.')).toBeInTheDocument()
   })
 })

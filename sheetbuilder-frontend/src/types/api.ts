@@ -1,4 +1,6 @@
-export type VerificationMode = 'Off' | 'Quick' | 'Full'
+export type VerificationMode = 'Off' | 'Rolls'
+/** Reports of old jobs can still carry the retired Quick/Full modes; they are displayed as stored. */
+export type ReportMode = VerificationMode | 'Quick' | 'Full'
 
 export type VerificationOutcome = 'Passed' | 'PassedWithWarnings' | 'Blocked' | 'NotChecked'
 
@@ -30,10 +32,20 @@ export interface VerificationExample {
   kind: 'wrong' | 'not-read' | 'text-wrong' | 'text-not-read'
 }
 
+export interface FixedBarcodeFinding {
+  symbology: string
+  value: string
+  lanes: number[]
+  rows: number
+  confirmedBy: string | null
+  confirmedAt: string | null
+  message: string
+}
+
 export interface VerificationReport {
   outcome: VerificationOutcome
   headline: string
-  mode: VerificationMode
+  mode: ReportMode
   csvRows: number
   pdfPages: number
   rowsChecked: number
@@ -42,6 +54,11 @@ export interface VerificationReport {
   staticBarcodes: unknown[]
   /** CSV used for the check, relative to the Cerm root; absent when no CSV was used. */
   csvPath?: string | null
+  selection?: 'RollBoundaries' | 'FirstAndLast'
+  rollProblems?: string[]
+  rollWarnings?: string[]
+  fixedBarcodes?: FixedBarcodeFinding[]
+  notes?: string[]
 }
 
 export interface CsvLookupResult {
@@ -65,6 +82,14 @@ export interface OverrideVerificationResponse {
   success: boolean
   downloadLocked: boolean
   downloadUrl: string
+}
+
+export interface ConfirmFixedResponse {
+  success: boolean
+  released: boolean
+  downloadLocked: boolean
+  downloadUrl: string | null
+  verification: VerificationReport
 }
 
 export interface PdfProcessingResponse {
