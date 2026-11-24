@@ -6,13 +6,15 @@ using Xunit.Abstractions;
 
 namespace ConsoleApp1_vdp_sheetbuilder.Tests.Verification;
 
-/// <summary>Skipped unless SHEETBUILDER_REAL_JOBS points to a folder with pairs &lt;name&gt;.pdf + &lt;name&gt;.csv.</summary>
+/// <summary>
+/// Skipped unless SHEETBUILDER_REAL_JOBS is set (to a folder with pairs &lt;name&gt;.pdf + &lt;name&gt;.csv). Once it
+/// is set, a missing folder fails the tests instead of skipping them (see Paths).
+/// </summary>
 public sealed class RealJobTheoryAttribute : TheoryAttribute
 {
     public RealJobTheoryAttribute()
     {
-        var dir = Environment.GetEnvironmentVariable("SHEETBUILDER_REAL_JOBS");
-        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SHEETBUILDER_REAL_JOBS")))
             Skip = "Set SHEETBUILDER_REAL_JOBS to a folder with <name>.pdf + <name>.csv pairs.";
     }
 }
@@ -30,6 +32,7 @@ public class RealJobAcceptanceTests
     // A job whose pair is missing fails the test: with the env var set, a silent skip would be false evidence.
     private static (string Pdf, string Csv) Paths(string job)
     {
+        if (!Directory.Exists(Dir)) Assert.Fail($"SHEETBUILDER_REAL_JOBS folder does not exist: {Dir}");
         var pdf = Path.Combine(Dir, job + ".pdf");
         var csv = Path.Combine(Dir, job + ".csv");
         if (!File.Exists(pdf)) Assert.Fail($"{job}: missing {pdf}");
@@ -68,6 +71,7 @@ public class RealJobAcceptanceTests
         var detail = $"{r.Outcome}: {r.Headline}; " + string.Join("; ", r.Lanes.Select(l => l.Summary));
         Assert.True(r.Outcome is VerificationOutcome.Passed or VerificationOutcome.PassedWithWarnings, detail);
         Assert.Equal(RowSelectionKind.RollBoundaries, r.Selection);
+        Assert.NotEmpty(r.Lanes);
         Assert.All(r.Lanes, l => { Assert.Equal(0, l.Wrong); Assert.Equal(0, l.TextWrong); });
         Assert.Empty(r.RollProblems);
         Assert.Empty(r.RollWarnings);
@@ -81,6 +85,7 @@ public class RealJobAcceptanceTests
         var p = Paths(job);
         var r = Run(p.Pdf, p.Csv);
         Assert.Equal(VerificationOutcome.Passed, r.Outcome);
+        Assert.NotEmpty(r.Lanes);
         Assert.All(r.Lanes, l => Assert.Equal(0, l.TextNotRead));
     }
 
