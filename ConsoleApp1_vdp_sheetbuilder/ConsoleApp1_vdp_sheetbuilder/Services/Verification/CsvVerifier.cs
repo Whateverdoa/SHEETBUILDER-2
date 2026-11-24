@@ -476,9 +476,10 @@ public static class CsvVerifier
                 headline = warnings.Count > 0
                     ? $"Passed with warnings: {_rows.Count} rows checked, {string.Join(", ", warnings)}"
                     : $"Passed: {_rows.Count} rows checked, all barcodes and printed numbers match the CSV";
-                if (_static.Count > 0) headline += $" (ignored static barcode {string.Join(", ", StaticBarcodes)})";
-                if (misreads > 0) headline += $" (ignored {Plural(misreads, "misread", "misreads")} in another symbology)";
             }
+            // Blocked headlines carry the ignored counts too: an unlinked placeholder barcode reads as static.
+            if (_static.Count > 0) headline += $" (ignored static barcode {string.Join(", ", StaticBarcodes)})";
+            if (misreads > 0) headline += $" (ignored {Plural(misreads, "misread", "misreads")} in another symbology)";
 
             return report(outcome, headline, _rows.Count, lanes, examples) with
             {

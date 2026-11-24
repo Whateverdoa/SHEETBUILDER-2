@@ -409,6 +409,23 @@ public class CsvVerifierTests
     }
 
     [Fact]
+    public void Blocked_HeadlineAlsoNamesIgnoredStaticBarcode()
+    {
+        var csv = RealLike();
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3, barcode: k => k == 2 ? V(p, 1) : V(p, k));
+            return page with { Barcodes = page.Barcodes.Append(new DecodedBarcode("8712345678906", "EAN_13", 320)).ToList() };
+        });
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Quick, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.StartsWith("Blocked: ", report.Headline);
+        Assert.EndsWith("(ignored static barcode 8712345678906)", report.Headline);
+    }
+
+    [Fact]
     public void AllRowsCovered_NotChecked()
     {
         var csv = Csv(10, 2, (_, _) => true);

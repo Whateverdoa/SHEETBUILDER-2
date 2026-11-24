@@ -77,6 +77,10 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
             {
                 return StatusCode(StatusCodes.Status403Forbidden, new { message = "Path is outside the Cerm folder." });
             }
+            catch (ArgumentException)
+            {
+                return BadRequest(new { message = "Path contains invalid characters." });
+            }
             catch (DirectoryNotFoundException)
             {
                 return NotFound(new { message = "Folder not found." });

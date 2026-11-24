@@ -481,6 +481,16 @@ public sealed class VerificationEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task Browse_PathWithInvalidCharacters_Returns400()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+
+        using var r = await client.GetAsync("/api/verification/browse?path=" + Uri.EscapeDataString("Klant\0x"));
+        Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
+    }
+
+    [Fact]
     public async Task Browse_MissingFolder_Returns404()
     {
         await using var app = App();
