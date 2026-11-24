@@ -98,6 +98,12 @@ public record VerificationReport(
     /// <summary>Which row selection produced the checked rows (roll boundaries, or first and last rows without roll structure).</summary>
     public RowSelectionKind Selection { get; init; }
 
+    /// <summary>
+    /// With <see cref="RowSelectionKind.FirstAndLast"/> (no roll structure): how many rows were taken from the start
+    /// and from the end (Verification:FallbackRows). Null otherwise.
+    /// </summary>
+    public int? FallbackRows { get; init; }
+
     /// <summary>Roll texts that disagree with the rolls of their lane: blocking.</summary>
     public IReadOnlyList<string> RollProblems { get; init; } = Array.Empty<string>();
 

@@ -46,6 +46,9 @@ public static class CsvVerifier
                 lanes ?? Array.Empty<LaneFinding>(), examples ?? Array.Empty<RowProblem>())
             {
                 Selection = selection.Kind,
+                FallbackRows = selection.Kind == RowSelectionKind.FirstAndLast && mode != VerificationMode.Off
+                    ? Math.Max(0, options.FallbackRows)
+                    : null,
                 RollProblems = rollTexts.Problems,
                 RollWarnings = rollTexts.Warnings
             };

@@ -533,6 +533,16 @@ public class CsvVerifierTests
     }
 
     [Fact]
+    public void Report_FallbackRows_FollowsConfig()
+    {
+        var options = new VerificationOptions { FallbackRows = 7 };
+        var plain = CsvVerifier.Verify(Csv(40, 3), new FakePages(40, (p, _) => Page(p, 3)), VerificationMode.Rolls, options);
+
+        Assert.Equal(7, plain.FallbackRows);
+        Assert.Equal(14, plain.RowsChecked);
+    }
+
+    [Fact]
     public void LaneWithoutStans_InCsvWithStans_Passes()
     {
         // Lanes 1 and 3 have stans rows 1 and 21 with roll texts; lane 2 is printed on every row.
@@ -554,6 +564,8 @@ public class CsvVerifierTests
 
         Assert.Equal(RowSelectionKind.RollBoundaries, stans.Selection);
         Assert.Equal(RowSelectionKind.FirstAndLast, plain.Selection);
+        Assert.Null(stans.FallbackRows);
+        Assert.Equal(10, plain.FallbackRows);
         Assert.Equal(VerificationOutcome.Passed, plain.Outcome);
         Assert.Empty(plain.RollProblems);
         Assert.Empty(plain.RollWarnings);
