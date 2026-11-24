@@ -31,11 +31,14 @@ public class RealJobAcceptanceTests
     public static IEnumerable<object[]> AllJobs() =>
         new[] { "weber-916202-vdp1", "weber-A17291-vdp1", "weber-A06234", "etiflex-S103096-vdp1" }.Select(j => new object[] { j });
 
-    private static (string Pdf, string Csv)? Paths(string job)
+    // A job whose pair is missing fails the test: with the env var set, a silent skip would be false evidence.
+    private static (string Pdf, string Csv) Paths(string job)
     {
         var pdf = Path.Combine(Dir, job + ".pdf");
         var csv = Path.Combine(Dir, job + ".csv");
-        return File.Exists(pdf) && File.Exists(csv) ? (pdf, csv) : null;
+        if (!File.Exists(pdf)) Assert.Fail($"{job}: missing {pdf}");
+        if (!File.Exists(csv)) Assert.Fail($"{job}: missing {csv}");
+        return (pdf, csv);
     }
 
     private VerificationReport Run(string pdf, string csvPath, VerificationMode mode)
@@ -63,41 +66,32 @@ public class RealJobAcceptanceTests
     [RealJobTheory, MemberData(nameof(AllJobs))]
     public void Quick_RealJob_Passes(string job)
     {
-        {
-            var p = Paths(job);
-            if (p is null) { _out.WriteLine($"{job}: files not found, skipped"); return; }
-            AssertPassed(Run(p.Value.Pdf, p.Value.Csv, VerificationMode.Quick));
-        }
+        var p = Paths(job);
+        AssertPassed(Run(p.Pdf, p.Csv, VerificationMode.Quick));
     }
 
     [RealJobTheory, MemberData(nameof(AllJobs))]
     public void Full_RealJob_Passes(string job)
     {
-        {
-            if (!FullEverywhere && !SmallJobs.Contains(job)) { _out.WriteLine($"{job}: Full skipped (set SHEETBUILDER_REAL_JOBS_FULL=1)"); return; }
-            var p = Paths(job);
-            if (p is null) { _out.WriteLine($"{job}: files not found, skipped"); return; }
-            AssertPassed(Run(p.Value.Pdf, p.Value.Csv, VerificationMode.Full));
-        }
+        if (!FullEverywhere && !SmallJobs.Contains(job)) { _out.WriteLine($"{job}: Full skipped (set SHEETBUILDER_REAL_JOBS_FULL=1)"); return; }
+        var p = Paths(job);
+        AssertPassed(Run(p.Pdf, p.Csv, VerificationMode.Full));
     }
 
     [RealJobTheory, MemberData(nameof(AllJobs))]
     public void Quick_SwappedKolom1AndKolom2_IsBlockedWithLane1Summary(string job)
     {
+        var p = Paths(job);
+        var swapped = Path.Combine(Path.GetTempPath(), "swap_" + Guid.NewGuid().ToString("N") + ".csv");
+        try
         {
-            var p = Paths(job);
-            if (p is null) { _out.WriteLine($"{job}: files not found, skipped"); return; }
-            var swapped = Path.Combine(Path.GetTempPath(), "swap_" + Guid.NewGuid().ToString("N") + ".csv");
-            try
-            {
-                WriteSwapped(p.Value.Csv, swapped);
-                var r = Run(p.Value.Pdf, swapped, VerificationMode.Quick);
-                Assert.Equal(VerificationOutcome.Blocked, r.Outcome);
-                var lane1 = r.Lanes.Single(l => l.Lane == 1).Summary;
-                Assert.Matches(@"^lane 1: \d+/\d+ barcodes contain Kolom_2, expected Kolom_1$", lane1);
-            }
-            finally { try { File.Delete(swapped); } catch { } }
+            WriteSwapped(p.Csv, swapped);
+            var r = Run(p.Pdf, swapped, VerificationMode.Quick);
+            Assert.Equal(VerificationOutcome.Blocked, r.Outcome);
+            var lane1 = r.Lanes.Single(l => l.Lane == 1).Summary;
+            Assert.Matches(@"^lane 1: \d+/\d+ barcodes contain Kolom_2, expected Kolom_1$", lane1);
         }
+        finally { try { File.Delete(swapped); } catch { } }
     }
 
     // Swaps the Kolom_1 and Kolom_2 values on every row (the file is plain comma-separated; fields are unquoted).
