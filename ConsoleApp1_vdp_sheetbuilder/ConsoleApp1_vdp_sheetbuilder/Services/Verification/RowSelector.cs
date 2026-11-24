@@ -1,5 +1,6 @@
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
+[System.Text.Json.Serialization.JsonConverter(typeof(System.Text.Json.Serialization.JsonStringEnumConverter))]
 public enum RowSelectionKind { RollBoundaries, FirstAndLast }
 
 /// <summary>Rows to verify (1-based, ascending, no duplicates) and which selection produced them.</summary>

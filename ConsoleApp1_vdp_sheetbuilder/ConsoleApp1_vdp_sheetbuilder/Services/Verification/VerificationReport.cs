@@ -36,4 +36,13 @@ public record VerificationReport(
 
     /// <summary>The CSV this report was checked against, relative to the Cerm root with '/' separators (null when none).</summary>
     public string? CsvPath { get; init; }
+
+    /// <summary>Which row selection produced the checked rows (roll boundaries, or first and last rows without roll structure).</summary>
+    public RowSelectionKind Selection { get; init; }
+
+    /// <summary>Roll texts that disagree with the rolls of their lane: blocking.</summary>
+    public IReadOnlyList<string> RollProblems { get; init; } = Array.Empty<string>();
+
+    /// <summary>Rolls without roll text, or whose roll text has no number range: warnings only.</summary>
+    public IReadOnlyList<string> RollWarnings { get; init; } = Array.Empty<string>();
 }

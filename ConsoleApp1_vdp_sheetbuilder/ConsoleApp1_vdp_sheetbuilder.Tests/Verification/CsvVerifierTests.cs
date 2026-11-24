@@ -10,15 +10,30 @@ public class CsvVerifierTests
     // Value of lane k on row r: unique per lane, never a substring of another lane's value on the same row.
     private static string V(int row, int lane) => (lane * 1_000_000 + row).ToString();
 
-    private static VerificationCsv Csv(int rows, int lanes, Func<int, int, bool>? covered = null)
+    // Covered rows carry a roll text naming the next run of their lane (like real jobs), printed rows none.
+    // text overrides the omschrijving of a row and lane when it returns non-null.
+    private static VerificationCsv Csv(int rows, int lanes, Func<int, int, bool>? covered = null,
+        Func<int, int, string?>? text = null)
     {
+        bool Covered(int r, int k) => covered?.Invoke(r, k) ?? false;
+        string RollText(int r, int k)
+        {
+            if (!Covered(r, k)) return "";
+            var first = r;
+            while (first <= rows && Covered(first, k)) first++;
+            if (first > rows) return "";
+            var last = first;
+            while (last + 1 <= rows && !Covered(last + 1, k)) last++;
+            return $"Rol | {V(first, k)} - {V(last, k)} | {last - first + 1} etiketten";
+        }
+
         var sb = new StringBuilder(string.Join(",",
             Enumerable.Range(1, lanes).Select(k => $"Kolom_{k},pdf_{k},omschrijving_{k}")));
         sb.Append('\n');
         for (var r = 1; r <= rows; r++)
         {
             sb.Append(string.Join(",", Enumerable.Range(1, lanes).Select(k =>
-                $"{V(r, k)},{((covered?.Invoke(r, k) ?? false) ? "stans.pdf" : "leeg.pdf")},rol {k}")));
+                $"{V(r, k)},{(Covered(r, k) ? "stans.pdf" : "leeg.pdf")},{text?.Invoke(r, k) ?? RollText(r, k)}")));
             sb.Append('\n');
         }
         var path = Path.Combine(Path.GetTempPath(), $"verif-{Guid.NewGuid():N}.csv");
@@ -254,8 +269,10 @@ public class CsvVerifierTests
         var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
         Assert.Equal(VerificationOutcome.Passed, report.Outcome);
-        Assert.Matches(@"^lane 2: (\d+)/\1 OK$", report.Lanes[1].Summary);
-        Assert.True(report.Lanes[1].Ok < report.RowsChecked);
+        Assert.Equal("lane 2: 19/19 OK", report.Lanes[1].Summary);
+        // Rows 2-6 and 36-40 (job and lane 1/3 roll boundaries) plus lane 2's one-row rolls on odd rows 7-35 (15).
+        // Lane 2 expects a barcode on the odd checked rows: 3, 5, 7..35, 37, 39 = 19.
+        Assert.Equal(25, report.RowsChecked);
         Assert.DoesNotContain(pages.Calls, c => c.Bands is not null);
     }
 
@@ -501,11 +518,76 @@ public class CsvVerifierTests
             Assert.Equal(seq.Examples, other.Examples);
             Assert.Equal(seq.StaticBarcodes, other.StaticBarcodes);
         }
-        var total = seq.RowsChecked;
+        // Lane 3's rolls between its stans rows (multiples of 7) are at most 6 rows, so every row of them is a
+        // boundary row: rows 2-200 minus 28 multiples of 7, plus row 196 (last 5 rows of lanes 1, 2, 4).
+        const int total = 172;
+        Assert.Equal(total, seq.RowsChecked);
         Assert.Equal(Enumerable.Range(1, total).Select(i => (i, total)), progress1);
         Assert.Equal(Enumerable.Range(1, total).Select(i => (i, total)), progress4);
         Assert.True(opened.Count > 2);
         Assert.All(opened, f => Assert.True(f.Disposed));
+    }
+
+    [Fact]
+    public void RollTextProblem_BlocksAndIsInHeadline()
+    {
+        // Lane 1's roll 2 (rows 22-40) is introduced on row 21 with a range shifted by one.
+        var csv = Csv(40, 3, (r, _) => r == 1 || r == 21,
+            (r, k) => r == 21 && k == 1 ? $"Rol 02 | {V(23, 1)} - {V(41, 1)} | 19 etiketten" : null);
+        var pages = new FakePages(40, (p, _) => Page(p, 3));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        var problem = Assert.Single(report.RollProblems);
+        Assert.Equal($"lane 1 roll 2: roll text says {V(23, 1)} - {V(41, 1)}, CSV roll runs {V(22, 1)} - {V(40, 1)}", problem);
+        Assert.StartsWith("Blocked: lane 1 roll 2: roll text says", report.Headline);
+        Assert.Equal($"Blocked: {problem}", report.Headline);
+        Assert.Empty(report.RollWarnings);
+    }
+
+    [Fact]
+    public void RollTextProblems_HeadlineListsFirstThreeThenCount_BeforeLaneSummaries()
+    {
+        // Every lane's roll 2 is introduced with a wrong range (4 problems); lane 1's barcodes carry Kolom_2.
+        var csv = Csv(40, 4, (r, _) => r == 1 || r == 21,
+            (r, k) => r == 21 ? $"Rol 02 | {V(23, k)} - {V(41, k)} | 19 etiketten" : null);
+        var pages = new FakePages(40, (p, _) => Page(p, 4, barcode: k => k == 1 ? V(p, 2) : V(p, k)));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal(4, report.RollProblems.Count);
+        Assert.Equal("Blocked: " + string.Join("; ", report.RollProblems.Take(3)) + "; and 1 more; " + report.Lanes[0].Summary,
+            report.Headline);
+    }
+
+    [Fact]
+    public void RollTextWarning_PassesWithWarning()
+    {
+        var csv = Csv(40, 3, (r, _) => r == 1 || r == 21, (r, k) => r == 21 && k == 1 ? "" : null);
+        var pages = new FakePages(40, (p, _) => Page(p, 3));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.PassedWithWarnings, report.Outcome);
+        Assert.Equal(new[] { "lane 1 roll 2 (rows 22–40): no roll text" }, report.RollWarnings);
+        Assert.Contains("1 roll text warning", report.Headline);
+        Assert.Equal("Passed with warnings: 20 rows checked, 1 roll text warning", report.Headline);
+        Assert.Empty(report.RollProblems);
+    }
+
+    [Fact]
+    public void Report_NamesRowSelection()
+    {
+        var stans = CsvVerifier.Verify(RealLike(), new FakePages(40, (p, _) => Page(p, 3)), VerificationMode.Rolls, Options);
+        var plain = CsvVerifier.Verify(Csv(40, 3), new FakePages(40, (p, _) => Page(p, 3)), VerificationMode.Rolls, Options);
+
+        Assert.Equal(RowSelectionKind.RollBoundaries, stans.Selection);
+        Assert.Equal(RowSelectionKind.FirstAndLast, plain.Selection);
+        Assert.Equal(VerificationOutcome.Passed, plain.Outcome);
+        Assert.Empty(plain.RollProblems);
+        Assert.Empty(plain.RollWarnings);
     }
 
     [Fact]

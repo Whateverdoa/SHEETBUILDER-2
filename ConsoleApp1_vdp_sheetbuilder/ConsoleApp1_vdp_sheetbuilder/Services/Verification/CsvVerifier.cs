@@ -34,11 +34,18 @@ public static class CsvVerifier
     {
         var covering = options.CoveringBackgrounds;
         var pdfPages = main.PageCount;
+        var selection = RowSelector.Select(csv, mode, options);
+        var rollTexts = RollTextResult.None;
 
         VerificationReport Report(VerificationOutcome outcome, string headline, int rowsChecked,
             IReadOnlyList<LaneFinding>? lanes, IReadOnlyList<RowProblem>? examples) =>
-            new(outcome, headline, mode, csv.RowCount, pdfPages, rowsChecked,
-                lanes ?? Array.Empty<LaneFinding>(), examples ?? Array.Empty<RowProblem>());
+            new VerificationReport(outcome, headline, mode, csv.RowCount, pdfPages, rowsChecked,
+                lanes ?? Array.Empty<LaneFinding>(), examples ?? Array.Empty<RowProblem>())
+            {
+                Selection = selection.Kind,
+                RollProblems = rollTexts.Problems,
+                RollWarnings = rollTexts.Warnings
+            };
 
         if (mode == VerificationMode.Off)
             return Report(VerificationOutcome.NotChecked, "Not checked: verification is off", 0, null, null);
@@ -46,7 +53,11 @@ public static class CsvVerifier
         if (csv.RowCount != pdfPages)
             return Report(VerificationOutcome.Blocked, $"{NotBelong}: {csv.RowCount} rows, {pdfPages} pages", 0, null, null);
 
-        var rows = RowSelector.Select(csv, mode, options).Rows;
+        // Roll texts are pure CSV logic: checked whenever the rows were selected by roll structure.
+        if (selection.Kind == RowSelectionKind.RollBoundaries)
+            rollTexts = RollTextCheck.Check(csv, RollStructure.Analyse(csv, covering));
+
+        var rows = selection.Rows;
         if (rows.Count == 0)
             return Report(VerificationOutcome.NotChecked,
                 "No visible barcodes to check: every checked row is covered", 0, null, null);
@@ -100,7 +111,7 @@ public static class CsvVerifier
             job.Store(i, pages.Read(rows[i], bands, job.Formats));
         });
 
-        return job.Classify(Report);
+        return job.Classify(Report, rollTexts);
     }
 
     /// <summary>
@@ -399,7 +410,8 @@ public static class CsvVerifier
             UncoveredLanes(_rows[i]).Where(k => !Variable(i).Any(b => LaneAt(b.CentreX) == k)).ToList();
 
         public VerificationReport Classify(
-            Func<VerificationOutcome, string, int, IReadOnlyList<LaneFinding>?, IReadOnlyList<RowProblem>?, VerificationReport> report)
+            Func<VerificationOutcome, string, int, IReadOnlyList<LaneFinding>?, IReadOnlyList<RowProblem>?, VerificationReport> report,
+            RollTextResult rollTexts)
         {
             var tally = Enumerable.Range(1, _lanes).Select(k => new Tally(k)).ToArray();
             var problems = new List<RowProblem>();
@@ -452,7 +464,10 @@ public static class CsvVerifier
 
             var lanes = tally.Select(t => t.ToFinding()).ToList();
             var misreads = Enumerable.Range(0, _rows.Count).Sum(Misreads);
-            var blocking = tally.Where(t => t.IsBlocking).Select(t => t.Summary).ToList();
+            // Roll-text problems lead the blocking reasons (first three, then a count), lane summaries follow.
+            var blocking = rollTexts.Problems.Take(3).ToList();
+            if (rollTexts.Problems.Count > 3) blocking.Add($"and {rollTexts.Problems.Count - 3} more");
+            blocking.AddRange(tally.Where(t => t.IsBlocking).Select(t => t.Summary));
             // Blocking problems (wrong, text-wrong, not-read in a lane that was never read) before warnings.
             bool Blocks(RowProblem p) => p.Kind is "wrong" or "text-wrong" || (p.Kind == "not-read" && tally[p.Lane - 1].NeverRead);
             var examples = problems.OrderBy(p => Blocks(p) ? 0 : 1).ThenBy(p => p.Row).ThenBy(p => p.Lane)
@@ -472,6 +487,8 @@ public static class CsvVerifier
                 var textNotRead = tally.Sum(t => t.TextNotRead);
                 if (notRead > 0) warnings.Add(Plural(notRead, "barcode", "barcodes") + " not read");
                 if (textNotRead > 0) warnings.Add(Plural(textNotRead, "printed number", "printed numbers") + " not found");
+                if (rollTexts.Warnings.Count > 0)
+                    warnings.Add(Plural(rollTexts.Warnings.Count, "roll text warning", "roll text warnings"));
                 outcome = warnings.Count > 0 ? VerificationOutcome.PassedWithWarnings : VerificationOutcome.Passed;
                 headline = warnings.Count > 0
                     ? $"Passed with warnings: {_rows.Count} rows checked, {string.Join(", ", warnings)}"
