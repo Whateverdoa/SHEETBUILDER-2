@@ -112,6 +112,56 @@ describe('VerificationPanel', () => {
     expect(screen.getByText('lane 1: 18/20 OK, 2 not read')).toBeInTheDocument()
   })
 
+  it('shows the barcode type and the evidence per lane (Stage 1)', () => {
+    render(
+      <VerificationPanel
+        verification={report({
+          outcome: 'Passed',
+          headline: 'Passed: 21 rows checked',
+          lanes: [
+            { lane: 1, ok: 21, wrong: 0, notRead: 0, textWrong: 0, textNotRead: 0, containsColumn: null, summary: 'lane 1: 21/21 OK',
+              symbologies: ['CODE_39'], verifiedBy: 'Both', notCheckedReason: null },
+            { lane: 2, ok: 0, wrong: 0, notRead: 0, textWrong: 0, textNotRead: 0, containsColumn: null, summary: 'lane 2: 21/21 printed values OK',
+              symbologies: [], verifiedBy: 'Text', notCheckedReason: null },
+          ],
+        })}
+      />
+    )
+    expect(screen.getByTestId('lane-evidence-1')).toHaveTextContent('Code 39 · barcode + text')
+    expect(screen.getByTestId('lane-evidence-2')).toHaveTextContent('printed value only')
+  })
+
+  it('marks a lane that could not be checked', () => {
+    render(
+      <VerificationPanel
+        verification={report({
+          outcome: 'PassedWithWarnings',
+          headline: 'Passed with warnings: lane 3 not checked',
+          lanes: [
+            { lane: 3, ok: 0, wrong: 0, notRead: 0, textWrong: 0, textNotRead: 20, containsColumn: null,
+              summary: 'lane 3: not checked: no barcode or printed value matches the CSV', symbologies: [], verifiedBy: 'NotChecked',
+              notCheckedReason: 'no-lane-verifiable' },
+          ],
+        })}
+      />
+    )
+    expect(screen.getByTestId('lane-evidence-3')).toHaveTextContent('not checked')
+  })
+
+  it('shows no evidence tag for reports stored before Stage 1', () => {
+    render(
+      <VerificationPanel
+        verification={report({
+          outcome: 'Passed',
+          headline: 'Passed',
+          lanes: [{ lane: 1, ok: 2, wrong: 0, notRead: 0, textWrong: 0, textNotRead: 0, containsColumn: null, summary: 'lane 1: 2/2 OK' }],
+        })}
+      />
+    )
+    expect(screen.getByText('lane 1: 2/2 OK')).toBeInTheDocument()
+    expect(screen.queryByTestId('lane-evidence-1')).not.toBeInTheDocument()
+  })
+
   it('names the CSV that was used', () => {
     render(<VerificationPanel verification={{ ...blockedReport, csvPath: 'Klant/F/J1/csv/J1_vdp1.csv' }} />)
     expect(screen.getByText('CSV used: Klant/F/J1/csv/J1_vdp1.csv')).toBeInTheDocument()

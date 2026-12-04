@@ -6,6 +6,7 @@ import { ApiError } from '../../services/api-client'
 import type {
   ConfirmFixedResponse,
   FixedBarcodeFinding,
+  LaneReport,
   PdfProcessingResponse,
   VerificationOutcome,
   VerificationReport,
@@ -163,6 +164,11 @@ export function VerificationPanel({ verification, className }: VerificationPanel
               }
             >
               {lane.summary}
+              {lane.verifiedBy && (
+                <span data-testid={`lane-evidence-${lane.lane}`} className="ml-2 text-slate-500 dark:text-slate-400">
+                  {laneEvidence(lane)}
+                </span>
+              )}
             </li>
           ))}
         </ul>
@@ -390,4 +396,19 @@ export function FixedBarcodeConfirmForm({ jobId, barcodes = [], onConfirmed, onR
       )}
     </form>
   )
+}
+
+const symbologyNames: Record<string, string> = {
+  QR_CODE: 'QR', DATA_MATRIX: 'DataMatrix', CODE_128: 'Code 128', CODE_39: 'Code 39', CODE_93: 'Code 93',
+  CODABAR: 'Codabar', EAN_13: 'EAN-13', EAN_8: 'EAN-8', UPC_A: 'UPC-A', UPC_E: 'UPC-E', ITF: 'ITF',
+  RSS_14: 'GS1 DataBar', RSS_EXPANDED: 'GS1 DataBar Expanded', PDF_417: 'PDF417',
+}
+
+/** "Code 39 · barcode + text", "printed value only", "not checked" (Stage 1 lane evidence). */
+function laneEvidence(lane: LaneReport): string {
+  if (lane.verifiedBy === 'NotChecked') return 'not checked'
+  if (lane.verifiedBy === 'Text') return 'printed value only'
+  const types = (lane.symbologies ?? []).map(t => symbologyNames[t] ?? t).join(', ')
+  const how = lane.verifiedBy === 'Both' ? 'barcode + text' : 'barcode'
+  return types ? `${types} · ${how}` : how
 }

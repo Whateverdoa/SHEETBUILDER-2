@@ -22,6 +22,12 @@ export interface LaneReport {
   textNotRead: number
   containsColumn: string | null
   summary: string
+  /** Barcode types determined for the lane (Stage 1); absent in reports stored before it. */
+  symbologies?: string[]
+  /** What verified the lane (Stage 1). */
+  verifiedBy?: 'Barcode' | 'Text' | 'Both' | 'NotChecked'
+  /** Stable reason code when the lane could not be checked. */
+  notCheckedReason?: string | null
 }
 
 export interface VerificationExample {
@@ -43,6 +49,8 @@ export interface FixedBarcodeFinding {
 }
 
 export interface VerificationReport {
+  /** Stable reason code when the job was Not checked (verification-off, no-csv, csv-layout-unknown, csv-layout-df-naar-csv, no-lane-verifiable). */
+  notCheckedReason?: string | null
   outcome: VerificationOutcome
   headline: string
   mode: ReportMode

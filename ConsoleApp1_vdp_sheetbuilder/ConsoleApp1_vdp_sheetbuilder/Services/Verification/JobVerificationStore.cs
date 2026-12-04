@@ -54,7 +54,7 @@ public class JobVerificationStore : IJobVerificationStore
         e.BarcodesNotRead = report.Lanes.Sum(l => l.NotRead);
         e.TextWrong = report.Lanes.Sum(l => l.TextWrong);
         e.Outcome = report.Outcome.ToString();
-        e.ReportJson = JsonSerializer.Serialize(report, Json);
+        e.ReportJson = WriteReport(report);
         e.CreatedAt = DateTime.UtcNow;
         e.OverrideReason = null;
         e.OverrideAt = null;
@@ -62,6 +62,9 @@ public class JobVerificationStore : IJobVerificationStore
     }
 
     /// <summary>A stored record's report, read the way it was written; throws when it cannot be read.</summary>
+    /// <summary>The stored form of a report (camelCase, enums as names); <see cref="ReadReport"/> reads it back.</summary>
+    public static string WriteReport(VerificationReport report) => JsonSerializer.Serialize(report, Json);
+
     public static VerificationReport ReadReport(JobVerificationEntity record) =>
         JsonSerializer.Deserialize<VerificationReport>(record.ReportJson, Json)
         ?? throw new InvalidOperationException($"verification report of job {record.JobId} is empty");

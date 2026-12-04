@@ -57,8 +57,11 @@ public class ReportService : IReportService
 
         var verifications = await db.JobVerification
             .Where(v => v.CreatedAt >= startDate && v.CreatedAt < endDate)
-            .Select(v => new { v.Outcome, Overridden = v.OverrideAt != null })
+            .Select(v => new { v.Outcome, Overridden = v.OverrideAt != null, v.ReportJson })
             .ToListAsync();
+        var notCheckedByReason = verifications.Where(v => v.Outcome == "NotChecked")
+            .GroupBy(v => NotCheckedReasonOf(v.ReportJson))
+            .ToDictionary(g => g.Key, g => g.Count());
 
         var summary = new ReportSummary
         {
@@ -66,6 +69,7 @@ public class ReportService : IReportService
             VerificationBlocked = verifications.Count(v => v.Outcome == "Blocked"),
             VerificationOverridden = verifications.Count(v => v.Outcome == "Blocked" && v.Overridden),
             VerificationNotChecked = verifications.Count(v => v.Outcome == "NotChecked"),
+            VerificationNotCheckedByReason = notCheckedByReason,
             VerificationChecked = verifications.Count(v => v.Outcome is "Passed" or "PassedWithWarnings" or "Blocked"),
             StartDate = startDate,
             EndDate = endDate,
@@ -276,9 +280,37 @@ public class ReportService : IReportService
         AddTableRow(table, "Blocked", summary.VerificationBlocked.ToString("N0"), regularFont);
         AddTableRow(table, "Overridden", summary.VerificationOverridden.ToString("N0"), regularFont);
         AddTableRow(table, "Not Checked", summary.VerificationNotChecked.ToString("N0"), regularFont);
+        foreach (var (code, count) in summary.VerificationNotCheckedByReason.OrderByDescending(p => p.Value).ThenBy(p => p.Key))
+            AddTableRow(table, "Not Checked: " + NotCheckedReasonLabel(code), count.ToString("N0"), regularFont);
 
         document.Add(table);
     }
+
+    // The stored report's notCheckedReason; "unknown" for reports stored before Stage 1 or unreadable JSON.
+    private static string NotCheckedReasonOf(string? reportJson)
+    {
+        if (string.IsNullOrWhiteSpace(reportJson)) return "unknown";
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(reportJson);
+            return doc.RootElement.TryGetProperty("notCheckedReason", out var r) && r.ValueKind == System.Text.Json.JsonValueKind.String
+                ? r.GetString()! : "unknown";
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return "unknown";
+        }
+    }
+
+    private static string NotCheckedReasonLabel(string code) => code switch
+    {
+        Verification.NotCheckedReasons.Off => "verification off",
+        Verification.NotCheckedReasons.NoCsv => "no CSV chosen",
+        Verification.NotCheckedReasons.UnknownLayout => "CSV layout not recognised",
+        Verification.NotCheckedReasons.DfNaarCsv => "df_naar_csv CSV",
+        Verification.NotCheckedReasons.NothingVerifiable => "nothing verifiable",
+        _ => "other / before Stage 1"
+    };
 
     private static void AddPerformanceTable(Document document, ReportSummary summary, PdfFont regularFont)
     {

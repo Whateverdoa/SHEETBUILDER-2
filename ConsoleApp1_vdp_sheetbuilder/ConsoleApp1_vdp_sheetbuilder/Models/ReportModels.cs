@@ -46,6 +46,9 @@ public class ReportSummary
     public int VerificationOverridden { get; set; }
     public int VerificationNotChecked { get; set; }
 
+    /// <summary>Not checked jobs per reason code (NotCheckedReasons; "unknown" for reports stored before Stage 1).</summary>
+    public Dictionary<string, int> VerificationNotCheckedByReason { get; set; } = new();
+
     // Daily Breakdown
     public List<DailyReportItem> DailyBreakdown { get; set; } = new();
 
