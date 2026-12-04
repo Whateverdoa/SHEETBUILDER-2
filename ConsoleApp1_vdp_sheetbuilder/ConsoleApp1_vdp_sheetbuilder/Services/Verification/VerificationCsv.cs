@@ -26,6 +26,7 @@ public static class NotCheckedReasons
     public const string UnknownLayout = "csv-layout-unknown";
     public const string DfNaarCsv = "csv-layout-df-naar-csv";
     public const string NothingVerifiable = "no-lane-verifiable";
+    public const string Shadow = "shadow-advisory";
 }
 
 /// <summary>

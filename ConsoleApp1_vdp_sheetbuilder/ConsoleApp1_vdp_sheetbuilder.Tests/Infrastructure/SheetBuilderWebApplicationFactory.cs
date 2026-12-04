@@ -49,7 +49,9 @@ public sealed class SheetBuilderWebApplicationFactory : WebApplicationFactory<Pr
                 ["Verification:CermRoot"] = _webRoot + "-cerm",
                 ["UploadReliability:EnforceProgressForLarge"] = "false",
                 ["UploadReliability:LargeFileThresholdMb"] = "500",
-                ["Database:Path"] = _dbPath
+                ["Database:Path"] = _dbPath,
+                // Shadow is the code default (decision D-B); tests that do not ask for it keep Enforce
+                ["Verification:Policy"] = "Enforce"
             };
             foreach (var (key, value) in _settings) overrides[key] = value;
 

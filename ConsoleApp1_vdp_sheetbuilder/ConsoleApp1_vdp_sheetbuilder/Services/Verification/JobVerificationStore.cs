@@ -65,6 +65,10 @@ public class JobVerificationStore : IJobVerificationStore
     /// <summary>The stored form of a report (camelCase, enums as names); <see cref="ReadReport"/> reads it back.</summary>
     public static string WriteReport(VerificationReport report) => JsonSerializer.Serialize(report, Json);
 
+    /// <summary>A report from its stored JSON form (see <see cref="WriteReport"/>).</summary>
+    public static VerificationReport ReportFromJson(string json) =>
+        JsonSerializer.Deserialize<VerificationReport>(json, Json) ?? throw new InvalidDataException("Empty report JSON.");
+
     public static VerificationReport ReadReport(JobVerificationEntity record) =>
         JsonSerializer.Deserialize<VerificationReport>(record.ReportJson, Json)
         ?? throw new InvalidOperationException($"verification report of job {record.JobId} is empty");

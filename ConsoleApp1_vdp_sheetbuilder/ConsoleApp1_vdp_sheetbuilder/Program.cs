@@ -66,6 +66,14 @@ builder.Services.AddSingleton(sp => new ConsoleApp1_vdp_sheetbuilder.Services.Ve
     sp.GetRequiredService<ConsoleApp1_vdp_sheetbuilder.Services.Verification.CermFs>()));
 builder.Services.AddHostedService<ConsoleApp1_vdp_sheetbuilder.Services.Verification.CermIndexRefreshService>();
 
+// Shadow verification (decision D-B, default policy): advisory background checks of every new job
+builder.Services.Configure<ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowOptions>(builder.Configuration.GetSection("Shadow"));
+builder.Services.AddSingleton(sp => new ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowSpool(
+    Path.Combine(sp.GetRequiredService<JobFileStorage>().Root, "shadow"),
+    sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowOptions>>().Value));
+builder.Services.AddSingleton<ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowProcessor>();
+builder.Services.AddHostedService<ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowWorker>();
+
 // Configure reporting options
 builder.Services.Configure<ReportingOptions>(builder.Configuration.GetSection("Reporting"));
 

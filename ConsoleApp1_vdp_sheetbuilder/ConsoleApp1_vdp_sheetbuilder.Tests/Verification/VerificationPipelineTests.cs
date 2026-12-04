@@ -198,7 +198,7 @@ public sealed class VerificationPipelineTests : IDisposable
 
     private PdfProcessingService Service(IPageInspectorFactory factory, IJobVerificationStore store) =>
         new(new JobFileStorage(_work), new ITextImpositionEngine(), NullLogger<PdfProcessingService>.Instance,
-            factory, store, Options.Create(new VerificationOptions { CermRoot = _cermRoot }));
+            factory, store, Options.Create(new VerificationOptions { CermRoot = _cermRoot, Policy = VerificationPolicy.Enforce }));
 
     // ---------- HTTP harness ----------
 
@@ -206,7 +206,154 @@ public sealed class VerificationPipelineTests : IDisposable
     {
         ["Verification:CermRoot"] = _cermRoot,
         ["Verification:DefaultMode"] = "Quick",
+        ["Verification:Policy"] = "Enforce",
     }, services);
+
+    private const string ShadowToken = "shadow-test-token";
+
+    // Shadow with a paused background worker (the test drives ShadowProcessor) and requests from loopback.
+    private SheetBuilderWebApplicationFactory ShadowApp(bool loopback = true, IDictionary<string, string?>? extra = null)
+    {
+        var settings = new Dictionary<string, string?>
+        {
+            ["Verification:CermRoot"] = _cermRoot,
+            ["Verification:Policy"] = "Shadow",
+            ["Shadow:ApiToken"] = ShadowToken,
+            ["Shadow:WorkerEnabled"] = "false",
+            ["Shadow:RetryDelaySeconds"] = "0",
+        };
+        foreach (var (k, v) in extra ?? new Dictionary<string, string?>()) settings[k] = v;
+        return new SheetBuilderWebApplicationFactory(settings,
+            loopback ? s => s.AddSingleton<Microsoft.AspNetCore.Hosting.IStartupFilter, LoopbackFilter>() : null);
+    }
+
+    private sealed class LoopbackFilter : Microsoft.AspNetCore.Hosting.IStartupFilter
+    {
+        public Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> Configure(Action<Microsoft.AspNetCore.Builder.IApplicationBuilder> next) => app =>
+        {
+            Microsoft.AspNetCore.Builder.UseExtensions.Use(app, (Microsoft.AspNetCore.Http.HttpContext ctx, Func<Task> nxt) =>
+            {
+                ctx.Connection.RemoteIpAddress = IPAddress.Loopback;
+                return nxt();
+            });
+            next(app);
+        };
+    }
+
+    private sealed class ShadowEntryDto
+    {
+        public string JobId { get; set; } = "";
+        public string Status { get; set; } = "";
+        public string? Outcome { get; set; }
+        public bool WouldBlock { get; set; }
+        public string? ReasonCode { get; set; }
+        public int Attempts { get; set; }
+        public VerificationReport? Report { get; set; }
+    }
+
+    private static async Task<ShadowEntryDto?> ShadowEntry(HttpClient client, string jobId)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/shadow/jobs/{jobId}");
+        request.Headers.Add("X-Shadow-Token", ShadowToken);
+        using var response = await client.SendAsync(request);
+        return response.StatusCode == HttpStatusCode.OK ? await response.Content.ReadFromJsonAsync<ShadowEntryDto>(Json) : null;
+    }
+
+    private static async Task<bool> ProcessShadowOnce(SheetBuilderWebApplicationFactory app) =>
+        await app.Services.GetRequiredService<ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowProcessor>().ProcessOnceAsync(CancellationToken.None);
+
+    // ---------- Shadow (decision D-B: the default policy; advisory, never changes the job or its download) ----------
+
+    [Theory]
+    [InlineData("process")]
+    [InlineData("process-with-progress")]
+    public async Task Shadow_RealMismatch_IsWouldBlock_AndTheJobAndDownloadStayAvailable(string endpoint)
+    {
+        var csv = WriteCsv();
+        await using var app = ShadowApp();
+        using var client = app.CreateClient();
+
+        using var post = await client.PostAsync($"/api/pdf/{endpoint}", Form(MislinkedPdf(), "J1_vdp1.pdf", csv, "Rolls"));
+        post.EnsureSuccessStatusCode();
+        var body = (await post.Content.ReadFromJsonAsync<StatusDto>(Json))!;
+        var jobId = body.JobId ?? body.Result?.JobId;
+        Assert.NotNull(jobId);
+        if (endpoint == "process-with-progress") await WaitForEndAsync(client, jobId!);
+
+        async Task AssertDownloadable()
+        {
+            using var dl = await client.GetAsync($"/api/pdf/jobs/{jobId}/download");
+            Assert.Equal(HttpStatusCode.OK, dl.StatusCode);
+        }
+        await AssertDownloadable();                                   // before the advisory check
+        Assert.Equal("NotChecked", (await Stored(app, jobId!))!.Outcome);
+        Assert.Equal("Queued", (await ShadowEntry(client, jobId!))!.Status);
+
+        Assert.True(await ProcessShadowOnce(app));
+
+        var entry = (await ShadowEntry(client, jobId!))!;
+        Assert.Equal("Completed", entry.Status);
+        Assert.Equal("Blocked", entry.Outcome);
+        Assert.True(entry.WouldBlock);
+        await AssertDownloadable();                                   // after a genuine advisory Blocked
+        Assert.Equal("NotChecked", (await Stored(app, jobId!))!.Outcome);
+        if (endpoint == "process-with-progress")
+            Assert.Equal("Completed", (await client.GetFromJsonAsync<StatusDto>($"/api/pdf/status/{jobId}", Json))!.Stage);
+    }
+
+    [Fact]
+    public async Task Shadow_ClientSendsOff_IsStillScheduled_MissingCsvIsSkipped()
+    {
+        await using var app = ShadowApp();
+        using var client = app.CreateClient();
+
+        var start = await StartAsync(client, Form(MatchingPdf(), "J1_vdp1.pdf", null, "Off"));
+        var end = await WaitForEndAsync(client, start.JobId!);
+        Assert.Equal("Completed", end.Stage);
+        Assert.True(await ProcessShadowOnce(app));
+
+        var entry = (await ShadowEntry(client, start.JobId!))!;
+        Assert.Equal(("Skipped", "csv-not-found"), (entry.Status, entry.ReasonCode));
+    }
+
+    [Fact]
+    public async Task Shadow_CermUnavailable_IsRetried_ThenFailed_JobUnaffected()
+    {
+        await using var app = ShadowApp(extra: new Dictionary<string, string?>
+        {
+            ["Verification:CermRoot"] = _cermRoot + "-missing",
+            ["Shadow:MaxAttempts"] = "2",
+        });
+        using var client = app.CreateClient();
+
+        var start = await StartAsync(client, Form(MatchingPdf(), "J1_vdp1.pdf", "Klant/Formaat/J1/csv/J1_vdp1.csv"));
+        Assert.Equal("Completed", (await WaitForEndAsync(client, start.JobId!)).Stage);
+
+        Assert.True(await ProcessShadowOnce(app));
+        var retry = (await ShadowEntry(client, start.JobId!))!;
+        Assert.Equal(("Queued", 1), (retry.Status, retry.Attempts));
+        Assert.True(await ProcessShadowOnce(app));
+        var failed = (await ShadowEntry(client, start.JobId!))!;
+        Assert.Equal(("Failed", "cerm-unavailable"), (failed.Status, failed.ReasonCode));
+    }
+
+    [Fact]
+    public async Task ShadowApi_WithoutToken_OrFromTheNetwork_IsForbidden()
+    {
+        await using var local = ShadowApp();
+        using var client = local.CreateClient();
+        using (var noToken = await client.GetAsync("/api/shadow/jobs"))
+            Assert.Equal(HttpStatusCode.Forbidden, noToken.StatusCode);
+
+        await using var remote = ShadowApp(loopback: false);
+        using var remoteClient = remote.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/shadow/jobs");
+        request.Headers.Add("X-Shadow-Token", ShadowToken);
+        using (var fromNetwork = await remoteClient.SendAsync(request))
+            Assert.Equal(HttpStatusCode.Forbidden, fromNetwork.StatusCode);
+    }
+
+
 
     private static MultipartFormDataContent Form(string pdfPath, string fileName, string? csvPath, string? mode = null)
     {

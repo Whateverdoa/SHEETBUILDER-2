@@ -49,6 +49,16 @@ public class ReportSummary
     /// <summary>Not checked jobs per reason code (NotCheckedReasons; "unknown" for reports stored before Stage 1).</summary>
     public Dictionary<string, int> VerificationNotCheckedByReason { get; set; } = new();
 
+    // Shadow verification (advisory; from the Shadow spool, jobs created in the period)
+    public int ShadowScheduled { get; set; }
+    public int ShadowCompleted { get; set; }
+    public int ShadowWouldBlock { get; set; }
+    public int ShadowFailed { get; set; }
+    public Dictionary<string, int> ShadowSkippedByReason { get; set; } = new();
+    /// <summary>Still waiting or running now (not limited to the period).</summary>
+    public int ShadowQueued { get; set; }
+    public double ShadowOldestQueuedMinutes { get; set; }
+
     // Daily Breakdown
     public List<DailyReportItem> DailyBreakdown { get; set; } = new();
 

@@ -22,6 +22,11 @@ public static class VerificationModes
 public class VerificationOptions
 {
     public VerificationMode DefaultMode { get; set; } = VerificationMode.Rolls;
+    /// <summary>
+    /// Shadow (default): every new job is verified in the background and the result is advisory ("would block");
+    /// the job and its download never wait for it. Enforce: the check runs inline and a Blocked job is locked.
+    /// </summary>
+    public VerificationPolicy Policy { get; set; } = VerificationPolicy.Shadow;
     public string CermRoot { get; set; } = "/Volumes/Cerm/VDP";
     public string[] CoveringBackgrounds { get; set; } = new[] { "stans.pdf" };
     /// <summary>Rows checked at each end of every production roll (and of the whole job).</summary>
@@ -34,3 +39,6 @@ public class VerificationOptions
     /// <summary>Verification workers per job. Each worker holds the whole PDF in memory (inputs reach 450 MB).</summary>
     public int MaxDegreeOfParallelism { get; set; } = 4;
 }
+
+/// <summary>How a verification result is used (config Verification:Policy).</summary>
+public enum VerificationPolicy { Enforce, Shadow }

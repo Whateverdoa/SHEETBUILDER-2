@@ -160,4 +160,46 @@ public class ReportVerificationTests : IDisposable
         foreach (var label in new[] { "Checked", "Passed", "Blocked", "Overridden", "Not Checked" })
             Assert.Contains(label, text);
     }
+
+    [Fact]
+    public async Task Report_CountsShadowJobsInRange()
+    {
+        await Seed();
+        var spoolDir = _dbFile + "-shadow";
+        var clock = new ShadowClock(Day.AddHours(10));
+        var spool = new ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowSpool(spoolDir, new ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowOptions(), clock);
+        string Src() { var f = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".pdf"); File.WriteAllText(f, "x"); return f; }
+        void Finish(string id, Func<ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowManifest, ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowResult> result)
+        {
+            spool.Stage(id, Src(), id + ".pdf", null, VerificationPolicy.Shadow);
+            var c = spool.TryClaimNext()!;
+            spool.Publish(c, result(c.Manifest));
+        }
+        var blocked = new VerificationReport(VerificationOutcome.Blocked, "Blocked: x", VerificationMode.Rolls, 1, 1, 1,
+            Array.Empty<LaneFinding>(), Array.Empty<RowProblem>());
+        var passed = blocked with { Outcome = VerificationOutcome.Passed, Headline = "Passed" };
+        Finish("a", m => ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowResult.Completed(m, blocked, clock.GetUtcNow()));
+        Finish("b", m => ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowResult.Completed(m, passed, clock.GetUtcNow()));
+        Finish("c", m => ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowResult.Skipped(m, "csv-not-found", "x", clock.GetUtcNow()));
+        Finish("d", m => ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowResult.Failed(m, "cerm-unavailable", "x", clock.GetUtcNow()));
+        spool.Stage("e", Src(), "e.pdf", null, VerificationPolicy.Shadow);           // still waiting
+
+        var service = new ReportService(_sp.GetRequiredService<IServiceScopeFactory>(), null!, NullLogger<ReportService>.Instance, spool);
+        var s = await service.GenerateReportDataAsync(Day, Day.AddDays(1));
+
+        Assert.Equal(5, s.ShadowScheduled);
+        Assert.Equal(2, s.ShadowCompleted);
+        Assert.Equal(1, s.ShadowWouldBlock);
+        Assert.Equal(1, s.ShadowFailed);
+        Assert.Equal(1, s.ShadowQueued);
+        Assert.Equal(1, s.ShadowSkippedByReason["csv-not-found"]);
+    }
+
+    private sealed class ShadowClock : TimeProvider
+    {
+        private readonly DateTimeOffset _now;
+        public ShadowClock(DateTime now) => _now = new DateTimeOffset(DateTime.SpecifyKind(now, DateTimeKind.Utc));
+        public override DateTimeOffset GetUtcNow() => _now;
+    }
 }
+

@@ -23,6 +23,10 @@ public static class CsvLocator
         => new("not-found", null, Array.Empty<string>(), nearest, msg);
 
     /// <summary>Uncached convenience overload: builds a throw-away index (a full scan) per call.</summary>
+    /// <summary>True when the lookup failed because Cerm could not be reached in time (worth retrying later).</summary>
+    public static bool IsUnavailable(CsvLookupResult result) =>
+        result.Status == "not-found" && (result.Message == TimedOut || result.Message.StartsWith("Cerm folder not available", StringComparison.Ordinal));
+
     public static CsvLookupResult Locate(string uploadedFileName, VerificationOptions options, CancellationToken ct)
         => Locate(uploadedFileName, options, new CermJobIndex(options), ct);
 

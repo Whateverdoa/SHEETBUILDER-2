@@ -31,10 +31,13 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         private readonly IPageInspectorFactory _inspectors;
         private readonly IJobVerificationStore _verificationStore;
         private readonly VerificationOptions _verification;
+        private readonly Shadow.ShadowSpool? _shadow;
 
         public PdfProcessingService(JobFileStorage storage, IImpositionEngine engine, ILogger<PdfProcessingService> logger,
-            IPageInspectorFactory inspectors, IJobVerificationStore verificationStore, IOptions<VerificationOptions> verification)
+            IPageInspectorFactory inspectors, IJobVerificationStore verificationStore, IOptions<VerificationOptions> verification,
+            Shadow.ShadowSpool? shadow = null)
         {
+            _shadow = shadow;
             _storage = storage;
             _engine = engine;
             _logger = logger;
@@ -133,11 +136,15 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 var cleanFileName = $"{Path.GetFileNameWithoutExtension(originalFileName)}_{postfix}{Path.GetExtension(originalFileName)}";
 
                 // The source must still exist here: verification reads the uploaded VDP PDF, not the sheets.
-                var approvals = await LoadApprovalsAsync(jobId, csvPath, mode);
-                var report = Verify(sourceFilePath, response.InputPages, csvPath, mode, progress, approvals) with
-                {
-                    CsvPath = RelativeCsvPath(csvPath)
-                };
+                // Shadow (default): no inline check; the job is unlocked and the source goes to the background worker.
+                var shadow = _verification.Policy == VerificationPolicy.Shadow;
+                var report = shadow
+                    ? new VerificationReport(VerificationOutcome.NotChecked,
+                        "Not checked here: verified in the background (Shadow, advisory only)", mode, 0, response.InputPages, 0,
+                        Array.Empty<LaneFinding>(), Array.Empty<RowProblem>())
+                    { NotCheckedReason = NotCheckedReasons.Shadow, CsvPath = RelativeCsvPath(csvPath) }
+                    : Verify(sourceFilePath, response.InputPages, csvPath, mode, progress,
+                        await LoadApprovalsAsync(jobId, csvPath, mode)) with { CsvPath = RelativeCsvPath(csvPath) };
                 // The record is keyed by job and names the physical output: clean names repeat across jobs.
                 var storedFileName = Path.GetFileName(outputFilePath);
                 await StoreAsync(jobId, csvPath, storedFileName, report);
@@ -145,6 +152,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 response.Verification = report;
                 response.StoredFileName = storedFileName;
                 response.DownloadLocked = report.Outcome == VerificationOutcome.Blocked;
+                if (shadow) StageForShadow(jobId, sourceFilePath, originalFileName, csvPath);
 
                 progress?.Stage(ProcessingStage.Finalizing, "Preparing download and cleanup...");
 
@@ -172,6 +180,30 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             }
 
             return response;
+        }
+
+        /// <summary>
+        /// Hands the uploaded PDF to the Shadow worker once the output is registered. Never fails the job: a full spool
+        /// or a staging error is recorded for the coverage report and the source is cleaned up as usual.
+        /// </summary>
+        private void StageForShadow(string jobId, string sourceFilePath, string originalFileName, string? csvPath)
+        {
+            if (_shadow is null)
+            {
+                _logger.LogWarning("Shadow policy without a Shadow spool: job {JobId} is not verified in the background", jobId);
+                return;
+            }
+            try
+            {
+                var staged = _shadow.Stage(jobId, sourceFilePath, originalFileName, csvPath, VerificationPolicy.Shadow);
+                _logger.LogInformation("Shadow job {JobId}: {Staged}", jobId, staged);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Shadow job {JobId}: staging failed; the job itself is unaffected", jobId);
+                try { _shadow.RecordFailedStage(jobId, originalFileName, ex.Message); }
+                catch (Exception inner) { _logger.LogError(inner, "Shadow job {JobId}: could not record the staging failure", jobId); }
+            }
         }
 
         // Reports name the CSV relative to CermRoot so no absolute server path reaches the browser.

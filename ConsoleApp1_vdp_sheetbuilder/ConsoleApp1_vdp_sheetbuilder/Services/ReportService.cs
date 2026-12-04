@@ -32,11 +32,15 @@ public class ReportService : IReportService
     private static readonly DeviceRgb SuccessGreen = new(39, 174, 96);
     private static readonly DeviceRgb ErrorRed = new(192, 57, 43);
 
+    private readonly Shadow.ShadowSpool? _shadow;
+
     public ReportService(
         IServiceScopeFactory scopeFactory,
         IWebHostEnvironment environment,
-        ILogger<ReportService> logger)
+        ILogger<ReportService> logger,
+        Shadow.ShadowSpool? shadow = null)
     {
+        _shadow = shadow;
         _scopeFactory = scopeFactory;
         _environment = environment;
         _logger = logger;
@@ -124,6 +128,7 @@ public class ReportService : IReportService
             });
         }
 
+        AddShadowStats(summary, startDate, endDate);
         return summary;
     }
 
@@ -175,6 +180,20 @@ public class ReportService : IReportService
             // CSV Verification Section
             AddSectionHeader(document, "CSV Verification", boldFont);
             AddVerificationTable(document, summary, regularFont);
+
+            if (summary.ShadowScheduled > 0 || summary.ShadowQueued > 0)
+            {
+                AddSectionHeader(document, "Shadow Verification (advisory)", boldFont);
+                var shadowTable = new Table(UnitValue.CreatePercentArray(new float[] { 2, 1 })).UseAllAvailableWidth().SetMarginBottom(15);
+                AddTableRow(shadowTable, "Scheduled", summary.ShadowScheduled.ToString("N0"), regularFont);
+                AddTableRow(shadowTable, "Completed", summary.ShadowCompleted.ToString("N0"), regularFont);
+                AddTableRow(shadowTable, "Would block", summary.ShadowWouldBlock.ToString("N0"), regularFont);
+                AddTableRow(shadowTable, "Failed", summary.ShadowFailed.ToString("N0"), regularFont);
+                foreach (var (reason, count) in summary.ShadowSkippedByReason.OrderByDescending(p => p.Value))
+                    AddTableRow(shadowTable, "Skipped: " + reason, count.ToString("N0"), regularFont);
+                AddTableRow(shadowTable, "Waiting now", $"{summary.ShadowQueued} (oldest {summary.ShadowOldestQueuedMinutes:F0} min)", regularFont);
+                document.Add(shadowTable);
+            }
 
             // Performance Metrics Section
             AddSectionHeader(document, "Performance Metrics", boldFont);
@@ -284,6 +303,32 @@ public class ReportService : IReportService
             AddTableRow(table, "Not Checked: " + NotCheckedReasonLabel(code), count.ToString("N0"), regularFont);
 
         document.Add(table);
+    }
+
+    private void AddShadowStats(ReportSummary summary, DateTime startDate, DateTime endDate)
+    {
+        if (_shadow is null) return;
+        try
+        {
+            var all = _shadow.List();
+            var start = new DateTimeOffset(DateTime.SpecifyKind(startDate, DateTimeKind.Utc));
+            var end = new DateTimeOffset(DateTime.SpecifyKind(endDate, DateTimeKind.Utc));
+            var inRange = all.Where(e => e.CreatedAt >= start && e.CreatedAt < end).ToList();
+            summary.ShadowScheduled = inRange.Count;
+            summary.ShadowCompleted = inRange.Count(e => e.Status == "Completed");
+            summary.ShadowWouldBlock = inRange.Count(e => e.WouldBlock);
+            summary.ShadowFailed = inRange.Count(e => e.Status == "Failed");
+            summary.ShadowSkippedByReason = inRange.Where(e => e.Status == "Skipped")
+                .GroupBy(e => e.ReasonCode ?? "unknown").ToDictionary(g => g.Key, g => g.Count());
+            var waiting = all.Where(e => e.Status is "Queued" or "Running").ToList();
+            summary.ShadowQueued = waiting.Count;
+            summary.ShadowOldestQueuedMinutes = waiting.Count == 0 ? 0
+                : Math.Round((DateTimeOffset.UtcNow - waiting.Min(e => e.CreatedAt)).TotalMinutes, 1);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Shadow statistics unavailable for the report");
+        }
     }
 
     // The stored report's notCheckedReason; "unknown" for reports stored before Stage 1 or unreadable JSON.

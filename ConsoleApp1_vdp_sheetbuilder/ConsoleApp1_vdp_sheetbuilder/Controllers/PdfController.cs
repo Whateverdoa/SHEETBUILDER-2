@@ -182,7 +182,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     request.RotationAngle,
                     request.Order,
                     csvPath,
-                    mode);
+                    mode,
+                    _verification.Policy);
 
                 var registration = _uploadReliabilityService.RegisterOrResolveJob(fingerprint.Value, () => _progressService.CreateJob());
 
