@@ -7,15 +7,18 @@ using Xunit.Abstractions;
 namespace ConsoleApp1_vdp_sheetbuilder.Tests.Verification;
 
 /// <summary>
-/// Skipped unless SHEETBUILDER_REAL_JOBS is set (to a folder with pairs &lt;name&gt;.pdf + &lt;name&gt;.csv). Once it
-/// is set, a missing folder fails the tests instead of skipping them (see Paths).
+/// Skipped unless the named variable is set (to a folder with pairs &lt;name&gt;.pdf + &lt;name&gt;.csv). Once it
+/// is set, a missing folder fails the tests instead of skipping them (see Paths). The November 2026 Weber/Etiflex
+/// jobs use SHEETBUILDER_REAL_JOBS_NOV (their fixtures were lost); the December matrix uses SHEETBUILDER_REAL_JOBS.
 /// </summary>
 public sealed class RealJobTheoryAttribute : TheoryAttribute
 {
-    public RealJobTheoryAttribute()
+    public const string November = "SHEETBUILDER_REAL_JOBS_NOV";
+
+    public RealJobTheoryAttribute(string variable = November)
     {
-        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SHEETBUILDER_REAL_JOBS")))
-            Skip = "Set SHEETBUILDER_REAL_JOBS to a folder with <name>.pdf + <name>.csv pairs.";
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(variable)))
+            Skip = $"Set {variable} to a folder with <name>.pdf + <name>.csv pairs.";
     }
 }
 
@@ -24,7 +27,7 @@ public class RealJobAcceptanceTests
     private readonly ITestOutputHelper _out;
     public RealJobAcceptanceTests(ITestOutputHelper output) => _out = output;
 
-    private static string Dir => Environment.GetEnvironmentVariable("SHEETBUILDER_REAL_JOBS")!;
+    private static string Dir => Environment.GetEnvironmentVariable(RealJobTheoryAttribute.November)!;
 
     public static IEnumerable<object[]> AllJobs() =>
         new[] { "weber-916202-vdp1", "weber-A17291-vdp1", "weber-A06234", "etiflex-S103096-vdp1" }.Select(j => new object[] { j });
@@ -32,7 +35,7 @@ public class RealJobAcceptanceTests
     // A job whose pair is missing fails the test: with the env var set, a silent skip would be false evidence.
     private static (string Pdf, string Csv) Paths(string job)
     {
-        if (!Directory.Exists(Dir)) Assert.Fail($"SHEETBUILDER_REAL_JOBS folder does not exist: {Dir}");
+        if (!Directory.Exists(Dir)) Assert.Fail($"{RealJobTheoryAttribute.November} folder does not exist: {Dir}");
         var pdf = Path.Combine(Dir, job + ".pdf");
         var csv = Path.Combine(Dir, job + ".csv");
         if (!File.Exists(pdf)) Assert.Fail($"{job}: missing {pdf}");
