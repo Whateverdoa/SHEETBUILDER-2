@@ -1307,5 +1307,50 @@ public class CsvVerifierTests
         Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
         Assert.All(report.Lanes, l => Assert.True(l.Wrong > 0));
     }
+
+    // ---------- final review fixes ----------
+
+    [Fact]
+    public void BarcodesReadableOnlyOnTheHighResolutionRetry_WithWrongValues_Block()
+    {
+        // Small codes: nothing at 200 dpi, wrong values at 300 dpi (bands); the printed numbers are right.
+        var pages = new FakePages(40, (p, bands) => Page(p, 3,
+            barcode: k => bands is null ? null : "9" + V(p, k)));
+
+        var report = CsvVerifier.Verify(RealLike(), pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.All(report.Lanes, l => Assert.True(l.Wrong > 0));
+    }
+
+    [Fact]
+    public void GridLayout_LaneWiredToItsNeighboursValue_Blocks()
+    {
+        var pages = new FakePages(40, (p, _) => GridPage(p, k => k == 3 ? V(p, 4) : V(p, k)));
+
+        var report = CsvVerifier.Verify(RealLike(4), pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.True(report.Lanes[2].Wrong > 0);
+        Assert.Equal("Kolom_4", report.Lanes[2].ContainsColumn);
+    }
+
+    [Fact]
+    public void TextOnlyLane_WiredToAnotherColumnOnEveryRow_Blocks()
+    {
+        var csv = NamedCsv(new[] { "Kolom", "alt", "pdf" }, 40, 2,
+            (r, k) => new[] { $"1{r:D4}{k}", $"9{r:D4}{k}", Cover(r) ? "stans.pdf" : "leeg.pdf" });
+        // Lane 1 prints its value; lane 2 prints its alt_2 value on every row.
+        var pages = new FakePages(40, (p, _) => new PageReading(p, 800, Array.Empty<DecodedBarcode>(), new[]
+        {
+            new TextRun($"1{p:D4}1", Centres[0]), new TextRun($"9{p:D4}2", Centres[1])
+        }));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.True(report.Lanes[1].TextWrong > 0);
+        Assert.Contains("alt_2", report.Lanes[1].Summary);
+    }
 }
 

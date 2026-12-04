@@ -183,7 +183,19 @@ public sealed class ShadowSpool
             if (m is null) continue;
             var claimedAt = m.ClaimedAt ?? new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero);
             if (claimedAt + TimeSpan.FromMinutes(_options.LeaseMinutes) > Now) continue;
-            WriteAtomic(QueueFile(m.JobId), m with { Attempts = m.Attempts + 1, ClaimToken = null, ClaimedAt = null, LastReason = "lease-expired" });
+            var attempts = m.Attempts + 1;
+            if (attempts >= _options.MaxAttempts)
+            {
+                // The job keeps killing or hanging its worker (native crash, out of memory): stop retrying it.
+                WriteAtomic(ResultFile(m.JobId), ShadowResult.Failed(m with { Attempts = attempts }, "lease-expired",
+                    $"No result after {attempts} attempts; the worker stopped or hung each time.", Now));
+                TryDelete(InputPdf(m.JobId));
+                TryDelete(InputCsv(m.JobId));
+            }
+            else
+            {
+                WriteAtomic(QueueFile(m.JobId), m with { Attempts = attempts, ClaimToken = null, ClaimedAt = null, LastReason = "lease-expired" });
+            }
             TryDelete(file);
             count++;
         }

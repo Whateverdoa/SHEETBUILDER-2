@@ -93,6 +93,19 @@ public class ReportVerificationTests : IDisposable
     }
 
     [Fact]
+    public async Task PdfReport_LabelsShadowJobs()
+    {
+        await SeedWithReasons(("NotChecked", false, Day.AddHours(1), NotCheckedReasons.Shadow));
+
+        var bytes = await Service().GeneratePdfReportAsync(Day, Day.AddDays(1));
+
+        using var doc = new PdfDocument(new PdfReader(new MemoryStream(bytes)));
+        var text = string.Join("\n", Enumerable.Range(1, doc.GetNumberOfPages())
+            .Select(p => iText.Kernel.Pdf.Canvas.Parser.PdfTextExtractor.GetTextFromPage(doc.GetPage(p))));
+        Assert.Contains("Not Checked: Shadow (checked in the background)", text);
+    }
+
+    [Fact]
     public void StoredReport_FromBeforeStage1_ReadsWithDefaults()
     {
         var old = new JobVerificationEntity

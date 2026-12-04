@@ -103,6 +103,20 @@ public static class CsvVerifier
             RowDone();
         });
         var readTypes = job.RecurringTypes(discovery);
+        if (readTypes.Count == 0)
+        {
+            // Nothing recurs at the first-pass resolution: small codes may only decode at the retry resolution.
+            // Look again on the discovery rows, one band per lane, before taking the job for text only.
+            ForEach(discovery.Count, main, open, degree, (pages, n) =>
+            {
+                var i = discovery[n];
+                var width = job.Readings[i].PageWidth;
+                var bands = Enumerable.Range(0, csv.LaneCount)
+                    .Select(k => (Left: k * width / csv.LaneCount, Right: (k + 1) * width / csv.LaneCount)).ToList();
+                job.Store(i, pages.Read(rows[i], bands));
+            });
+            readTypes = job.RecurringTypes(discovery);
+        }
 
         // Pass 1: the remaining selected rows, with only the types found.
         var rest = Enumerable.Range(1, rows.Count - 1).Except(discovery).ToList();
@@ -306,8 +320,10 @@ public static class CsvVerifier
             var pieces = values.Concat(values.SelectMany(Parts)).Distinct(StringComparer.Ordinal).ToList();
             var shapes = pieces.Select(Shape).ToHashSet(StringComparer.Ordinal);
             // Words with a value or part, or with the shape of one (a wrong digit there is evidence, see Classify).
+            var cells = _csv.Cells(row).Select(c => c.Value.Trim())
+                .Where(v => v.Length > 0 && !v.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).ToHashSet(StringComparer.Ordinal);
             var words = reading.Text.Where(w => pieces.Any(v => w.Text.Contains(v, StringComparison.Ordinal))
-                                                || shapes.Contains(Shape(w.Text.Trim()))).ToList();
+                                                || shapes.Contains(Shape(w.Text.Trim())) || cells.Contains(w.Text.Trim())).ToList();
             Readings[i] = reading with { Text = words };
         }
 
@@ -651,12 +667,22 @@ public static class CsvVerifier
         /// </summary>
         private List<DecodedBarcode> GridCandidates(int i, int row, int lane)
         {
-            var page = Variable(i).ToList();
-            var own = page.Where(b => SameValue(b.Value, ExpectedBarcode(row, lane))).Take(1).ToList();
-            if (own.Count > 0) return own;
+            var page = Variable(i).OrderBy(b => b.CentreX).ToList();
             var lanes = UncoveredLanes(row).ToList();
-            var strays = page.Where(b => !lanes.Any(j => SameValue(b.Value, ExpectedBarcode(row, j)))).OrderBy(b => b.CentreX).ToList();
-            var missing = lanes.Where(j => !page.Any(b => SameValue(b.Value, ExpectedBarcode(row, j)))).ToList();
+            // Each lane claims one copy of its own value; what is left over (other values, or a second copy of a
+            // lane's value: a lane wired to its neighbour) are strays.
+            var claimed = new HashSet<int>();
+            var found = new Dictionary<int, DecodedBarcode>();
+            foreach (var j in lanes)
+            {
+                var hit = page.Select((b, n) => (b, n)).FirstOrDefault(x => !claimed.Contains(x.n) && SameValue(x.b.Value, ExpectedBarcode(row, j)));
+                if (hit.b is null) continue;
+                claimed.Add(hit.n);
+                found[j] = hit.b;
+            }
+            if (found.TryGetValue(lane, out var own)) return new List<DecodedBarcode> { own };
+            var strays = page.Where((_, n) => !claimed.Contains(n)).ToList();
+            var missing = lanes.Where(j => !found.ContainsKey(j)).ToList();
             var n = missing.IndexOf(lane);
             return n >= 0 && n < strays.Count ? new List<DecodedBarcode> { strays[n] } : new List<DecodedBarcode>();
         }
@@ -748,11 +774,21 @@ public static class CsvVerifier
                     var misprint = textX[k - 1] is { } x
                         ? bandWords.FirstOrDefault(w => Math.Abs(w.CentreX - x) <= TextPositionTolerance && shapes.Contains(Shape(w.Text.Trim())))
                         : null;
+                    // A word shaped like the value that is another column of this row: the template prints that column.
+                    var wiredTo = bandWords.Select(w => (Text: w.Text.Trim(), Column: ColumnOf(row, w.Text.Trim())))
+                        .FirstOrDefault(x => x.Column is not null && x.Column != _csv.ValueColumn(k)
+                                             && shapes.Contains(Shape(x.Text)));
                     if (other.Value is not null)
                     {
                         t.TextWrong++;
                         t.TextColumns[other.Column] = t.TextColumns.GetValueOrDefault(other.Column) + 1;
                         problems.Add(new RowProblem(row, k, expected, other.Value, "text-wrong"));
+                    }
+                    else if (wiredTo.Column is not null)
+                    {
+                        t.TextWrong++;
+                        t.TextColumns[wiredTo.Column] = t.TextColumns.GetValueOrDefault(wiredTo.Column) + 1;
+                        problems.Add(new RowProblem(row, k, expected, wiredTo.Text, "text-wrong"));
                     }
                     else if (misprint is not null)
                     {

@@ -354,6 +354,7 @@ public class ReportService : IReportService
         Verification.NotCheckedReasons.UnknownLayout => "CSV layout not recognised",
         Verification.NotCheckedReasons.DfNaarCsv => "df_naar_csv CSV",
         Verification.NotCheckedReasons.NothingVerifiable => "nothing verifiable",
+        Verification.NotCheckedReasons.Shadow => "Shadow (checked in the background)",
         _ => "other / before Stage 1"
     };
 

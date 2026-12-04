@@ -48,7 +48,9 @@ public sealed class ShadowProcessor
         var m = claim.Manifest;
         try
         {
-            var result = await RunAsync(m, ct);
+            // Off the caller's thread: RunAsync is synchronous share I/O and PDF work (it must never hold up
+            // host startup or a request thread).
+            var result = await Task.Run(() => RunAsync(m, ct), ct);
             if (!_spool.Publish(claim, result))
                 _logger.LogWarning("Shadow job {JobId}: claim expired before publishing; a newer attempt owns it", m.JobId);
             else
@@ -169,6 +171,9 @@ public sealed class ShadowWorker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // Hosted services start before the web server and run ExecuteAsync synchronously until its first await:
+        // yield first, so queued work left by the previous run never delays startup.
+        await Task.Yield();
         if (!_options.WorkerEnabled)
         {
             _logger.LogInformation("Shadow worker paused (Shadow:WorkerEnabled=false)");

@@ -99,6 +99,26 @@ public class ShadowSpoolTests : IDisposable
     }
 
     [Fact]
+    public void ExpiredLease_AtMaxAttempts_IsFailed_NotRetriedForever()
+    {
+        // A job that kills the process (native crash, OOM) leaves an expired claim behind every time.
+        var spool = Spool(new ShadowOptions { LeaseMinutes = 10, MaxAttempts = 2 });
+        spool.Stage("job1", Source(), "a.pdf", null, VerificationPolicy.Shadow);
+        spool.TryClaimNext();
+        _clock.Now = _clock.Now.AddMinutes(11);
+        spool.ReclaimExpired();                       // attempt 1: back in the queue
+        spool.TryClaimNext();
+        _clock.Now = _clock.Now.AddMinutes(11);
+
+        spool.ReclaimExpired();                       // attempt 2: the limit
+
+        var entry = spool.Get("job1")!;
+        Assert.Equal(("Failed", "lease-expired"), (entry.Status, entry.ReasonCode));
+        Assert.Null(spool.TryClaimNext());
+        Assert.False(File.Exists(spool.InputPdf("job1")));
+    }
+
+    [Fact]
     public void Requeue_WaitsForTheDelay_AndCountsTheAttempt()
     {
         var spool = Spool();
