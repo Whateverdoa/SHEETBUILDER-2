@@ -211,20 +211,28 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         private VerificationReport Verify(string sourceFilePath, int pdfPages, string? csvPath, VerificationMode mode,
             JobProgress? progress, IReadOnlyCollection<FixedBarcodeApproval> approvals)
         {
-            VerificationReport Ended(VerificationOutcome outcome, string headline, int csvRows = 0) =>
-                new(outcome, headline, mode, csvRows, pdfPages, 0, Array.Empty<LaneFinding>(), Array.Empty<RowProblem>());
+            VerificationReport Ended(VerificationOutcome outcome, string headline, int csvRows = 0, string? reason = null) =>
+                new(outcome, headline, mode, csvRows, pdfPages, 0, Array.Empty<LaneFinding>(), Array.Empty<RowProblem>())
+                    { NotCheckedReason = reason };
 
             if (mode == VerificationMode.Off)
-                return Ended(VerificationOutcome.NotChecked, "Not checked: verification is off");
+                return Ended(VerificationOutcome.NotChecked, "Not checked: verification is off", reason: NotCheckedReasons.Off);
             if (string.IsNullOrWhiteSpace(csvPath))
-                return Ended(VerificationOutcome.NotChecked, "Not checked: no CSV chosen");
+                return Ended(VerificationOutcome.NotChecked, "Not checked: no CSV chosen", reason: NotCheckedReasons.NoCsv);
 
             progress?.Stage(ProcessingStage.Verifying, $"Checking barcodes against {Path.GetFileName(csvPath)}...");
 
             VerificationCsv csv;
             try
             {
-                csv = VerificationCsv.Load(csvPath);
+                var read = VerificationCsv.Read(csvPath);
+                if (read.Csv is null)
+                {
+                    // Readable, but not a layout the check understands: say so instead of blocking (decision D2).
+                    _logger.LogInformation("Verification CSV layout not supported ({Reason}): {CsvPath}", read.ReasonCode, csvPath);
+                    return Ended(VerificationOutcome.NotChecked, read.Headline!, reason: read.ReasonCode);
+                }
+                csv = read.Csv;
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
             {

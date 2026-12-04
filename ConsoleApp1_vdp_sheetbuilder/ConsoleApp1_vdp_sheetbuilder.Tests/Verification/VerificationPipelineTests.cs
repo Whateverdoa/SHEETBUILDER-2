@@ -384,7 +384,8 @@ public sealed class VerificationPipelineTests : IDisposable
     public async Task UnreadableCsv_IsBlocked()
     {
         var bad = Path.Combine(_cermRoot, "Klant", "Formaat", "J1", "csv", "bad.csv");
-        File.WriteAllText(bad, "a,b,c\n1,2,3\n");
+        Directory.CreateDirectory(Path.GetDirectoryName(bad)!);
+        File.WriteAllText(bad, "");
         var store = new MemoryStore();
         var progress = new ProgressService(NullLogger<ProgressService>.Instance);
         var jobId = progress.CreateJob();
@@ -397,6 +398,30 @@ public sealed class VerificationPipelineTests : IDisposable
         Assert.Equal(VerificationOutcome.Blocked, result.Verification!.Outcome);
         Assert.StartsWith("CSV could not be read: ", result.Verification.Headline);
         Assert.Equal(VerificationOutcome.Blocked, store.Saved[jobId].Report.Outcome);
+    }
+
+    [Theory]
+    [InlineData("a,b,c\n1,2,3\n", NotCheckedReasons.UnknownLayout, "Not checked: CSV layout not recognised")]
+    [InlineData("pdf_1,omschrijving_1,Artnr_1,sluitbarcode_1\nleeg.pdf,Thee | Rol 1 | 10 etiketten,,00000000\n",
+        NotCheckedReasons.DfNaarCsv, "Not checked: df_naar_csv CSV")]
+    public async Task UnsupportedLayout_IsNotChecked_NotLocked(string content, string reasonCode, string headline)
+    {
+        var path = Path.Combine(_cermRoot, "Klant", "Formaat", "J1", "csv", "other.csv");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content);
+        var store = new MemoryStore();
+        var progress = new ProgressService(NullLogger<ProgressService>.Instance);
+        var jobId = progress.CreateJob();
+
+        var result = await Service(new PdfPageInspectorFactory(), store)
+            .ProcessPdfWithProgressFromPath(MatchingPdf(), "J1_vdp1.pdf", 0, "Norm", jobId, progress, path, VerificationMode.Rolls);
+
+        Assert.True(result.Success);
+        Assert.False(result.DownloadLocked);
+        Assert.Equal(VerificationOutcome.NotChecked, result.Verification!.Outcome);
+        Assert.StartsWith(headline, result.Verification.Headline);
+        Assert.Equal(reasonCode, result.Verification.NotCheckedReason);
+        Assert.Equal(VerificationOutcome.NotChecked, store.Saved[jobId].Report.Outcome);
     }
 
     [Fact]

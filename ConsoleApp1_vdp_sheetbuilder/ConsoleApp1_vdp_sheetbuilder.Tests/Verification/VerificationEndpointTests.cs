@@ -35,7 +35,8 @@ public sealed class VerificationEndpointTests : IDisposable
         _cermRoot = Path.Combine(_work, "cerm");
         Directory.CreateDirectory(Path.Combine(_cermRoot, "Klant", "Formaat", "916202_612503", "csv"));
         File.WriteAllText(Path.Combine(_cermRoot, "Klant", "Formaat", "916202_612503", "csv", "916202_612503 VDP_1.csv"), "a,b\n");
-        File.WriteAllText(Path.Combine(_cermRoot, "bad.csv"), "a,b,c\n1,2,3\n");
+        // Empty = unreadable: still Blocked. (A readable unknown layout such as "a,b,c" is Not checked since Stage 1.)
+        File.WriteAllText(Path.Combine(_cermRoot, "bad.csv"), "");
         _pdf = Path.Combine(_work, "input.pdf");
         using var sample = PdfSampleFactory.CreateSamplePdf(pageCount: 2);
         using var file = File.Create(_pdf);

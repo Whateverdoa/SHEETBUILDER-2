@@ -61,6 +61,9 @@ public record VerificationReport(
 {
     public const int MaxExamples = 20;
 
+    /// <summary>Why the job was Not checked, as a stable code from <see cref="NotCheckedReasons"/> (null otherwise).</summary>
+    public string? NotCheckedReason { get; init; }
+
     /// <summary>Values of all <see cref="FixedBarcodes"/>, confirmed or not (kept for older readers).</summary>
     public IReadOnlyList<string> StaticBarcodes { get; init; } = Array.Empty<string>();
 

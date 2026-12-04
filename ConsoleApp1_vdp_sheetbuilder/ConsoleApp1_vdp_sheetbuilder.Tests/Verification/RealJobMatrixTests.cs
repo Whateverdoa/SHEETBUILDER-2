@@ -63,12 +63,14 @@ public class RealJobMatrixTests
         var options = new VerificationOptions();
         VerificationReport Ended(VerificationOutcome outcome, string headline) =>
             new(outcome, headline, VerificationMode.Rolls, 0, 0, 0, Array.Empty<LaneFinding>(), Array.Empty<RowProblem>());
-        VerificationCsv csv;
-        try { csv = VerificationCsv.Load(csvPath); }
+        CsvReadResult read;
+        try { read = VerificationCsv.Read(csvPath); }
         catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
         {
             return Ended(VerificationOutcome.Blocked, $"CSV could not be read: {ex.Message}");
         }
+        if (read.Csv is null) return Ended(VerificationOutcome.NotChecked, read.Headline!) with { NotCheckedReason = read.ReasonCode };
+        var csv = read.Csv;
         try
         {
             return CsvVerifier.Verify(csv, () => new PdfPageInspectorFactory().Open(pdf), VerificationMode.Rolls,
