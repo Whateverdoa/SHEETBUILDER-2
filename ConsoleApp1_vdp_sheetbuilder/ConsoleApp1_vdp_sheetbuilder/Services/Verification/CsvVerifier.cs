@@ -77,7 +77,7 @@ public static class CsvVerifier
         }
 
         // The first row confirms the CSV belongs to this PDF before anything else is read.
-        var first = main.Read(rows[0]);
+        var first = main.Discover(rows[0]);
         if (!job.AnyValueOnPage(rows[0], first))
         {
             first = main.Read(rows[0], new[] { (0f, first.PageWidth) });
@@ -91,17 +91,32 @@ public static class CsvVerifier
         job.Store(0, first);
         RowDone();
 
-        // Pass 1: read the remaining selected rows.
-        ForEach(rows.Count - 1, main, open, degree, (pages, n) =>
+        // Determine the barcode first: up to DiscoveryRowsPerLane rows per lane are read with one reader per type
+        // (a lenient reader cannot claim another type's barcode there). Only the types that recur on them are
+        // decoded on the other rows; none means the job carries no barcodes and those rows are read as text.
+        var discovery = job.DiscoveryRows(DiscoveryRowsPerLane);
+        var toDiscover = discovery.Where(i => i != 0).ToList(); // the first row was read this way already
+        ForEach(toDiscover.Count, main, open, degree, (pages, n) =>
         {
-            var i = n + 1;
-            job.Store(i, pages.Read(rows[i]));
+            var i = toDiscover[n];
+            job.Store(i, pages.Discover(rows[i]));
+            RowDone();
+        });
+        var readTypes = job.RecurringTypes(discovery);
+
+        // Pass 1: the remaining selected rows, with only the types found.
+        var rest = Enumerable.Range(1, rows.Count - 1).Except(discovery).ToList();
+        ForEach(rest.Count, main, open, degree, (pages, n) =>
+        {
+            var i = rest[n];
+            job.Store(i, pages.Read(rows[i], null, readTypes));
             RowDone();
         });
 
         job.FindStaticBarcodes();
         job.FindJobFormats();
         job.FindLaneCentres();
+        job.FindLaneTypes();
         job.FindSystematicOtherSymbology();
 
         // Pass 2: re-read rows where an expected lane has no barcode, with only those lanes as retry bands and
@@ -160,6 +175,46 @@ public static class CsvVerifier
 
     private static string Clean(string value) => value.Trim();
 
+    /// <summary>Rows per lane read with every reader to determine the lane's barcode type.</summary>
+    public const int DiscoveryRowsPerLane = 10;
+
+    /// <summary>Decoded rows a type needs in a lane before it counts as that lane's barcode (or every row when fewer).</summary>
+    public const int RowsToDetermineType = 3;
+
+    // A decoded payload equals the CSV value as written, or with GS1 AI brackets and FNC1 separators removed.
+    private static bool SameValue(string decoded, string expected)
+    {
+        var d = Clean(decoded);
+        if (d == expected) return true;
+        if (expected.Length == 0 || expected[0] != '(') return false;
+        var gs1 = Gs1Ai.IsMatch(expected) ? expected.Replace("(", "").Replace(")", "") : null;
+        return gs1 is not null && d.Replace("\u001d", "").Replace("]C1", "") == gs1;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex Gs1Ai =
+        new(@"^(\(\d{2,4}\)[^()]+)+$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    // "P065 - 18.03.27" -> ["P065", "18.03.27"]: the parts a value may be printed in (separate words). Parts shorter
+    // than three characters are not used (they match too much).
+    private static IReadOnlyList<string> Parts(string value)
+    {
+        var parts = value.Split(new[] { " - ", "|", " ", "\t" }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return parts.Length > 1 && parts.All(x => x.Length >= 3) ? parts : Array.Empty<string>();
+    }
+
+    // Character classes of a value (digit 9, letter A, others kept): a wrong digit keeps the shape.
+    private static string Shape(string value) =>
+        new(value.Select(c => char.IsDigit(c) ? '9' : char.IsLetter(c) ? 'A' : c).ToArray());
+
+    // The value printed whole or in all its parts among the words.
+    private static bool Printed(IReadOnlyCollection<string> words, string value)
+    {
+        if (value.Length == 0) return false;
+        if (words.Any(w => w.Contains(value, StringComparison.Ordinal))) return true;
+        var parts = Parts(value);
+        return parts.Count > 1 && parts.All(pt => words.Any(w => w.Contains(pt, StringComparison.Ordinal)));
+    }
+
     private static string Plural(int n, string one, string many) => $"{n} {(n == 1 ? one : many)}";
 
     private sealed class Job
@@ -173,6 +228,22 @@ public static class CsvVerifier
         private HashSet<string> _formats = new(StringComparer.Ordinal);
         private HashSet<int> _realOtherLanes = new();
         private double[] _centres = Array.Empty<double>();
+        private HashSet<string>[] _laneTypes = Array.Empty<HashSet<string>>();
+        private bool[] _laneHasBarcodes = Array.Empty<bool>();
+        private bool _grid;
+
+        /// <summary>Note added to a grid job's report: what was and was not checked.</summary>
+        public const string GridNote = "labels in a grid (lanes share a column): values are checked per page, lane positions are not";
+
+        /// <summary>
+        /// Labels in a grid (a sticker sheet: lanes share a column, Kerstman A23129). Positions cannot tell such lanes
+        /// apart without knowing the sheet layout, so values are checked per page (every lane's value must be on its
+        /// page, any other value is wrong) and lane positions are not.
+        /// </summary>
+        public bool IsGrid => _grid;
+
+        // Lanes whose value-matched barcodes sit in the same column (within this many points) form a grid.
+        private const double GridColumnTolerance = 12;
 
         public Job(VerificationCsv csv, IReadOnlyCollection<string> covering, IReadOnlyList<int> rows)
         {
@@ -187,27 +258,41 @@ public static class CsvVerifier
         public PageReading[] Readings { get; }
 
         private string Expected(int row, int lane) => Clean(_csv.Value(row, lane));
+        private string ExpectedBarcode(int row, int lane) => Clean(_csv.BarcodeValue(row, lane));
 
         private IEnumerable<int> UncoveredLanes(int row) =>
             Enumerable.Range(1, _lanes).Where(k => !_csv.IsCovered(row, k, _covering));
 
-        // First column ("Kolom_j") of this row whose value equals the given value.
+        // First column of this row (lane order; the background file excluded) whose value equals the given value:
+        // names the column a wrong barcode or number was wired to.
         private string? ColumnOf(int row, string value)
         {
             for (var j = 1; j <= _lanes; j++)
             {
-                var v = Expected(row, j);
-                if (v.Length > 0 && v == value) return $"Kolom_{j}";
+                if (Expected(row, j) is { Length: > 0 } v && SameValue(value, v)) return _csv.ValueColumn(j);
+                if (ExpectedBarcode(row, j) is { Length: > 0 } b && SameValue(value, b)) return _csv.BarcodeColumn(j);
             }
+            foreach (var cell in _csv.Cells(row))
+                if (!cell.Value.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase) && SameValue(value, Clean(cell.Value)))
+                    return cell.Column;
             return null;
         }
 
+        // The barcode payload or value of one of the row's lanes (what a job's barcode type is determined on).
+        private bool IsLaneBarcodeValue(int row, string value) =>
+            Enumerable.Range(1, _lanes).Any(k => SameValue(value, ExpectedBarcode(row, k)) || SameValue(value, Expected(row, k)));
+
+        /// <summary>
+        /// The first checked row confirms the CSV belongs to the PDF: a lane's barcode payload or value decoded,
+        /// or a lane's value printed whole or in all its parts. A single shared fragment (a date, an artwork name)
+        /// is not enough, because a value only counts with every part.
+        /// </summary>
         public bool AnyValueOnPage(int row, PageReading reading)
         {
-            var values = UncoveredLanes(row).Select(k => Expected(row, k)).Where(v => v.Length > 0).ToList();
-            return values.Any(v =>
-                reading.Barcodes.Any(b => Clean(b.Value) == v) ||
-                reading.Text.Any(t => t.Text.Contains(v, StringComparison.Ordinal)));
+            var words = reading.Text.Select(t => t.Text).ToList();
+            return UncoveredLanes(row).Any(k =>
+                reading.Barcodes.Any(b => SameValue(b.Value, ExpectedBarcode(row, k)) || SameValue(b.Value, Expected(row, k)))
+                || Printed(words, Expected(row, k)));
         }
 
         /// <summary>
@@ -218,7 +303,11 @@ public static class CsvVerifier
         {
             var row = _rows[i];
             var values = Enumerable.Range(1, _lanes).Select(k => Expected(row, k)).Where(v => v.Length > 0).ToList();
-            var words = reading.Text.Where(w => values.Any(v => w.Text.Contains(v, StringComparison.Ordinal))).ToList();
+            var pieces = values.Concat(values.SelectMany(Parts)).Distinct(StringComparer.Ordinal).ToList();
+            var shapes = pieces.Select(Shape).ToHashSet(StringComparer.Ordinal);
+            // Words with a value or part, or with the shape of one (a wrong digit there is evidence, see Classify).
+            var words = reading.Text.Where(w => pieces.Any(v => w.Text.Contains(v, StringComparison.Ordinal))
+                                                || shapes.Contains(Shape(w.Text.Trim()))).ToList();
             Readings[i] = reading with { Text = words };
         }
 
@@ -306,11 +395,65 @@ public static class CsvVerifier
 
         public void FindJobFormats()
         {
+            var need = Math.Min(RowsToDetermineType, Readings.Length);
             _formats = new HashSet<string>(
-                Enumerable.Range(0, Readings.Length).SelectMany(i => Readings[i].Barcodes
-                    .Where(b => ColumnOf(_rows[i], Clean(b.Value)) is not null).Select(b => b.Format)),
+                Enumerable.Range(0, Readings.Length)
+                    .SelectMany(i => Readings[i].Barcodes.Where(b => IsLaneBarcodeValue(_rows[i], b.Value)).Select(b => b.Format).Distinct())
+                    .GroupBy(f => f, StringComparer.Ordinal)
+                    .Where(g => g.Count() >= need)
+                    .Select(g => g.Key),
                 StringComparer.Ordinal);
         }
+
+        /// <summary>Indices of the first <paramref name="perLane"/> checked rows of every lane that has a label there.</summary>
+        public List<int> DiscoveryRows(int perLane) => Enumerable.Range(1, _lanes)
+            .SelectMany(k => Enumerable.Range(0, _rows.Count).Where(i => UncoveredLanes(_rows[i]).Contains(k)).Take(perLane))
+            .Distinct().OrderBy(i => i).ToList();
+
+        /// <summary>
+        /// Types decoded on at least <see cref="RowsToDetermineType"/> discovery rows (every row when there are fewer):
+        /// the only types decoded on the remaining rows. Sporadic decodes (misreads) do not recur and drop out.
+        /// </summary>
+        public IReadOnlyCollection<string> RecurringTypes(IReadOnlyList<int> discovery)
+        {
+            var need = Math.Min(RowsToDetermineType, discovery.Count);
+            return discovery.SelectMany(i => Readings[i].Barcodes.Select(b => b.Format).Distinct())
+                .GroupBy(f => f, StringComparer.Ordinal)
+                .Where(g => need > 0 && g.Count() >= need)
+                .Select(g => g.Key).OrderBy(f => f, StringComparer.Ordinal).ToList();
+        }
+
+        /// <summary>
+        /// Per lane: the types whose payload equals the lane's CSV barcode value in the lane's band on enough rows
+        /// (the lane's determined types), and whether the lane carries barcodes at all - determined types, or
+        /// checked barcodes in its band on enough rows and on at least half the rows that expect one (a barcode
+        /// wired to the wrong column never matches the CSV, but still recurs and is still checked).
+        /// </summary>
+        public void FindLaneTypes()
+        {
+            _laneTypes = new HashSet<string>[_lanes];
+            _laneHasBarcodes = new bool[_lanes];
+            for (var k = 1; k <= _lanes; k++)
+            {
+                var lane = k;
+                var expecting = Enumerable.Range(0, _rows.Count).Where(i => UncoveredLanes(_rows[i]).Contains(lane)).ToList();
+                var need = Math.Min(RowsToDetermineType, expecting.Count);
+                _laneTypes[k - 1] = new HashSet<string>(expecting
+                    .SelectMany(i => LaneBarcodes(i, lane).Where(b => SameValue(b.Value, ExpectedBarcode(_rows[i], lane)))
+                        .Select(b => b.Format).Distinct())
+                    .GroupBy(f => f, StringComparer.Ordinal)
+                    .Where(g => need > 0 && g.Count() >= need).Select(g => g.Key), StringComparer.Ordinal);
+                var withBarcode = expecting.Count(i => LaneBarcodes(i, lane).Any());
+                _laneHasBarcodes[k - 1] = _laneTypes[k - 1].Count > 0
+                    || (need > 0 && withBarcode >= need && withBarcode * 2 >= expecting.Count);
+            }
+        }
+
+        private bool JobHasBarcodes => _laneHasBarcodes.Any(x => x);
+
+        // The checked barcodes of reading i that belong to lane k: by position, or the whole page for a grid.
+        private IEnumerable<DecodedBarcode> LaneBarcodes(int i, int k) =>
+            _grid ? Variable(i) : Variable(i).Where(b => LaneAt(b.CentreX) == k);
 
         /// <summary>
         /// A sporadic decode in a symbology the job does not use, whose value is no Kolom value of its row, is a
@@ -361,12 +504,44 @@ public static class CsvVerifier
         /// </summary>
         public void FindLaneCentres()
         {
-            var byValue = Medians(ValueSamples());
-            var byOrder = Medians(OrderSamples());
+            var minSamples = Math.Min(RowsToDetermineType, Readings.Length);
+            var byValue = Medians(ValueSamples(), minSamples);
+            var byOrder = Medians(OrderSamples(), minSamples);
+            // A grid shows as two lanes in one column: by matched value, or (values all wrong) by left-to-right order.
+            static bool SharedColumn(double?[] centres)
+            {
+                var xs = centres.Where(c => c.HasValue).Select(c => c!.Value).OrderBy(x => x).ToList();
+                return xs.Zip(xs.Skip(1)).Any(pair => pair.Second - pair.First < GridColumnTolerance);
+            }
+            _grid = SharedColumn(byValue) || SharedColumn(byOrder);
             var v = IsIncreasing(byValue) ? byValue : null;
             var o = IsIncreasing(byOrder) ? byOrder : null;
             var known = v is not null && (o is null || Count(v) >= Count(o)) ? v : o ?? new double?[_lanes];
+            if (Count(known) < _lanes && TextCentres() is { } text)
+            {
+                // Lanes without enough barcodes take their centre from the printed values (text-only lanes).
+                var merged = known.Select((c, i) => c ?? (double?)text[i]).ToArray();
+                if (IsIncreasing(merged)) known = merged;
+                else if (Count(known) == 0) known = text.Select(x => (double?)x).ToArray();
+            }
             _centres = Fill(known);
+        }
+
+        /// <summary>
+        /// Lane centres of a job without barcodes: the positions of the kept words (values, their parts and words of
+        /// their shape) split into as many groups as lanes at the widest gaps. Null when there are too few positions.
+        /// </summary>
+        private double[]? TextCentres()
+        {
+            var xs = Readings.Where(r => r is not null).SelectMany(r => r.Text).Select(t => (double)t.CentreX)
+                .OrderBy(x => x).ToList();
+            if (xs.Count == 0) return null;
+            if (_lanes == 1) return new[] { xs.Average() };
+            var cuts = Enumerable.Range(1, xs.Count - 1).Select(i => (Index: i, Gap: xs[i] - xs[i - 1]))
+                .OrderByDescending(g => g.Gap).Take(_lanes - 1).Where(g => g.Gap > 0).Select(g => g.Index).OrderBy(i => i).ToList();
+            if (cuts.Count != _lanes - 1) return null;
+            var bounds = new[] { 0 }.Concat(cuts).Concat(new[] { xs.Count }).ToList();
+            return Enumerable.Range(0, _lanes).Select(n => xs.Skip(bounds[n]).Take(bounds[n + 1] - bounds[n]).Average()).ToArray();
         }
 
         private List<double>[] ValueSamples()
@@ -377,8 +552,8 @@ public static class CsvVerifier
                 var row = _rows[i];
                 foreach (var k in UncoveredLanes(row))
                 {
-                    var expected = Expected(row, k);
-                    var hits = Variable(i).Where(b => Clean(b.Value) == expected).ToList();
+                    var expected = ExpectedBarcode(row, k);
+                    var hits = Variable(i).Where(b => SameValue(b.Value, expected)).ToList();
                     if (hits.Count == 1) samples[k - 1].Add(hits[0].CentreX);
                 }
             }
@@ -400,9 +575,9 @@ public static class CsvVerifier
 
         private List<double>[] NewSamples() => Enumerable.Range(0, _lanes).Select(_ => new List<double>()).ToArray();
 
-        private static double?[] Medians(List<double>[] samples) => samples.Select(s =>
+        private static double?[] Medians(List<double>[] samples, int minSamples = 1) => samples.Select(s =>
         {
-            if (s.Count == 0) return (double?)null;
+            if (s.Count == 0 || s.Count < minSamples) return (double?)null;
             var sorted = s.OrderBy(x => x).ToList();
             var mid = sorted.Count / 2;
             return sorted.Count % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
@@ -451,6 +626,7 @@ public static class CsvVerifier
         /// <summary>Lane k's horizontal band: halfway to the neighbouring lane centres, page edges outside.</summary>
         public (float Left, float Right) Band(int lane, float pageWidth)
         {
+            if (_grid) return (0f, pageWidth); // a grid lane is not a column: retry the whole page
             var left = lane == 1 ? 0 : (_centres[lane - 2] + _centres[lane - 1]) / 2;
             var right = lane == _lanes ? Math.Max(pageWidth, _centres[lane - 1]) : (_centres[lane - 1] + _centres[lane]) / 2;
             return ((float)left, (float)right);
@@ -463,15 +639,62 @@ public static class CsvVerifier
             return _lanes;
         }
 
-        public List<int> MissingLanes(int i) =>
-            UncoveredLanes(_rows[i]).Where(k => !Variable(i).Any(b => LaneAt(b.CentreX) == k)).ToList();
+        public List<int> MissingLanes(int i) => !JobHasBarcodes
+            ? new List<int>()
+            : _grid
+                ? UncoveredLanes(_rows[i]).Where(k => !Variable(i).Any(b => SameValue(b.Value, ExpectedBarcode(_rows[i], k)))).Take(1).ToList()
+                : UncoveredLanes(_rows[i]).Where(k => !Variable(i).Any(b => LaneAt(b.CentreX) == k)).ToList();
+
+        /// <summary>
+        /// A grid lane's barcodes on page i: its own value when on the page; otherwise the page's values that belong
+        /// to no lane of the row, the n-th of them for the n-th lane whose value is missing (wrong, or none: not read).
+        /// </summary>
+        private List<DecodedBarcode> GridCandidates(int i, int row, int lane)
+        {
+            var page = Variable(i).ToList();
+            var own = page.Where(b => SameValue(b.Value, ExpectedBarcode(row, lane))).Take(1).ToList();
+            if (own.Count > 0) return own;
+            var lanes = UncoveredLanes(row).ToList();
+            var strays = page.Where(b => !lanes.Any(j => SameValue(b.Value, ExpectedBarcode(row, j)))).OrderBy(b => b.CentreX).ToList();
+            var missing = lanes.Where(j => !page.Any(b => SameValue(b.Value, ExpectedBarcode(row, j)))).ToList();
+            var n = missing.IndexOf(lane);
+            return n >= 0 && n < strays.Count ? new List<DecodedBarcode> { strays[n] } : new List<DecodedBarcode>();
+        }
+
+        // Words of a misprinted value sit where the lane's value is printed: within this many points of it.
+        private const float TextPositionTolerance = 8f;
+
+        /// <summary>Per lane, the median position of words showing the lane's value (null where never found).</summary>
+        private double?[] TextPositions()
+        {
+            var samples = NewSamples();
+            for (var i = 0; i < _rows.Count; i++)
+            {
+                var row = _rows[i];
+                foreach (var k in UncoveredLanes(row))
+                {
+                    var expected = Expected(row, k);
+                    var first = Parts(expected).FirstOrDefault() ?? expected;
+                    var hits = Readings[i].Text.Where(w => LaneAt(w.CentreX) == k
+                        && (w.Text.Contains(expected, StringComparison.Ordinal) || w.Text.Contains(first, StringComparison.Ordinal))).ToList();
+                    if (hits.Count >= 1 && expected.Length > 0) samples[k - 1].Add(hits[0].CentreX);
+                }
+            }
+            return Medians(samples);
+        }
 
         public VerificationReport Classify(
             Func<VerificationOutcome, string, int, IReadOnlyList<LaneFinding>?, IReadOnlyList<RowProblem>?, VerificationReport> report,
             RollTextResult rollTexts, IReadOnlyCollection<FixedBarcodeApproval> approvals)
         {
-            var tally = Enumerable.Range(1, _lanes).Select(k => new Tally(k)).ToArray();
+            var tally = Enumerable.Range(1, _lanes).Select(k => new Tally(k, _csv.BarcodeColumn(k), _csv.ValueColumn(k))
+            {
+                HasBarcodes = _laneHasBarcodes[k - 1],
+                JobHasBarcodes = JobHasBarcodes,
+                Types = _laneTypes[k - 1].OrderBy(f => f, StringComparer.Ordinal).ToList()
+            }).ToArray();
             var problems = new List<RowProblem>();
+            var textX = TextPositions();
 
             for (var i = 0; i < _rows.Count; i++)
             {
@@ -481,35 +704,60 @@ public static class CsvVerifier
                 {
                     var t = tally[k - 1];
                     var expected = Expected(row, k);
+                    var barcode = ExpectedBarcode(row, k);
                     t.Expected++;
 
-                    // A. Barcodes: every variable barcode in the band must equal Kolom_k; each other one is wrong.
-                    var inBand = Variable(i).Where(b => LaneAt(b.CentreX) == k).OrderBy(b => b.CentreX).ToList();
-                    if (inBand.Count == 0)
+                    // A. Barcodes (lanes that carry them): every variable barcode in the band must equal the lane's
+                    // barcode column; each other one is wrong. In a job with barcodes, a lane without one is a warning.
+                    var inBand = _grid
+                        ? GridCandidates(i, row, k)
+                        : Variable(i).Where(b => LaneAt(b.CentreX) == k).OrderBy(b => b.CentreX).ToList();
+                    if (t.HasBarcodes || JobHasBarcodes)
                     {
-                        t.NotRead++;
-                        problems.Add(new RowProblem(row, k, expected, null, "not-read"));
-                    }
-                    if (inBand.Any(b => Clean(b.Value) == expected)) t.Ok++;
-                    foreach (var actual in inBand.Select(b => Clean(b.Value)).Where(v => v != expected))
-                    {
-                        t.Wrong++;
-                        var column = ColumnOf(row, actual);
-                        if (column is not null) t.WrongColumns[column] = t.WrongColumns.GetValueOrDefault(column) + 1;
-                        problems.Add(new RowProblem(row, k, expected, actual, "wrong"));
+                        if (inBand.Count == 0)
+                        {
+                            t.NotRead++;
+                            problems.Add(new RowProblem(row, k, barcode, null, "not-read"));
+                        }
+                        if (inBand.Any(b => SameValue(b.Value, barcode))) t.Ok++;
+                        foreach (var actual in inBand.Select(b => Clean(b.Value)).Where(v => !SameValue(v, barcode)))
+                        {
+                            t.Wrong++;
+                            var column = ColumnOf(row, actual);
+                            if (column is not null) t.WrongColumns[column] = t.WrongColumns.GetValueOrDefault(column) + 1;
+                            problems.Add(new RowProblem(row, k, barcode, actual, "wrong"));
+                        }
                     }
 
-                    // C. Printed number: the band must contain Kolom_k; another column's value without it is wrong.
-                    var words = reading.Text.Where(w => LaneAt(w.CentreX) == k).Select(w => w.Text).ToList();
-                    if (words.Any(w => w.Contains(expected, StringComparison.Ordinal))) continue;
+                    // C. Printed value: the band must show the lane's value whole or in all its parts; another lane's
+                    // value is wrong, and so is a word of the value's shape where this lane's value is printed.
+                    var bandWords = _grid ? reading.Text.ToList() : reading.Text.Where(w => LaneAt(w.CentreX) == k).ToList();
+                    var words = bandWords.Select(w => w.Text).ToList();
+                    if (Printed(words, expected)) { t.TextOk++; continue; }
+                    if (_grid)
+                    {
+                        // Every lane's value is on a grid page: another lane's value or a same-shape word proves nothing.
+                        t.TextNotRead++;
+                        problems.Add(new RowProblem(row, k, expected, null, "text-not-read"));
+                        continue;
+                    }
                     var other = Enumerable.Range(1, _lanes).Where(j => j != k)
-                        .Select(j => (Column: $"Kolom_{j}", Value: Expected(row, j)))
-                        .FirstOrDefault(c => c.Value.Length > 0 && words.Any(w => w.Contains(c.Value, StringComparison.Ordinal)));
+                        .Select(j => (Column: _csv.ValueColumn(j), Value: Expected(row, j)))
+                        .FirstOrDefault(c => c.Value.Length > 0 && Printed(words, c.Value));
+                    var shapes = new[] { expected }.Concat(Parts(expected)).Select(Shape).ToHashSet(StringComparer.Ordinal);
+                    var misprint = textX[k - 1] is { } x
+                        ? bandWords.FirstOrDefault(w => Math.Abs(w.CentreX - x) <= TextPositionTolerance && shapes.Contains(Shape(w.Text.Trim())))
+                        : null;
                     if (other.Value is not null)
                     {
                         t.TextWrong++;
                         t.TextColumns[other.Column] = t.TextColumns.GetValueOrDefault(other.Column) + 1;
                         problems.Add(new RowProblem(row, k, expected, other.Value, "text-wrong"));
+                    }
+                    else if (misprint is not null)
+                    {
+                        t.TextWrong++;
+                        problems.Add(new RowProblem(row, k, expected, misprint.Text.Trim(), "text-wrong"));
                     }
                     else
                     {
@@ -525,8 +773,11 @@ public static class CsvVerifier
             var blocking = rollTexts.Problems.Take(3).ToList();
             if (rollTexts.Problems.Count > 3) blocking.Add($"and {rollTexts.Problems.Count - 3} more");
             blocking.AddRange(tally.Where(t => t.IsBlocking).Select(t => t.Summary));
+            var applicable = tally.Where(t => t.Expected > 0).ToList();
+            var unverified = applicable.Where(t => t.VerifiedBy == LaneVerifiedBy.NotChecked).Select(t => t.Lane).ToList();
+            var nothingVerified = applicable.Count > 0 && unverified.Count == applicable.Count;
             // Blocking problems (wrong, text-wrong, not-read in a lane that was never read) before warnings.
-            bool Blocks(RowProblem p) => p.Kind is "wrong" or "text-wrong" || (p.Kind == "not-read" && tally[p.Lane - 1].NeverRead);
+            bool Blocks(RowProblem p) => p.Kind is "wrong" or "text-wrong";
             var examples = problems.OrderBy(p => Blocks(p) ? 0 : 1).ThenBy(p => p.Row).ThenBy(p => p.Lane)
                 .Take(VerificationReport.MaxExamples).ToList();
 
@@ -539,6 +790,12 @@ public static class CsvVerifier
                     outcome = VerificationOutcome.Blocked;
                     headline = "Blocked: " + string.Join("; ", reasons);
                 }
+                else if (nothingVerified)
+                {
+                    outcome = VerificationOutcome.NotChecked;
+                    headline = $"Not checked: {_rows.Count} rows read, but no barcode or printed value of any lane matches the CSV " +
+                               "(barcode type not supported, or the values are not printed as text)";
+                }
                 else
                 {
                     var warnings = new List<string>();
@@ -548,10 +805,13 @@ public static class CsvVerifier
                     if (textNotRead > 0) warnings.Add(Plural(textNotRead, "printed number", "printed numbers") + " not found");
                     if (rollTexts.Warnings.Count > 0)
                         warnings.Add(Plural(rollTexts.Warnings.Count, "roll text warning", "roll text warnings"));
+                    if (unverified.Count > 0) warnings.Add(LaneList(unverified) + " not checked");
                     outcome = warnings.Count > 0 ? VerificationOutcome.PassedWithWarnings : VerificationOutcome.Passed;
                     headline = warnings.Count > 0
                         ? $"Passed with warnings: {_rows.Count} rows checked, {string.Join(", ", warnings)}"
-                        : $"Passed: {_rows.Count} rows checked, all barcodes and printed numbers match the CSV";
+                        : JobHasBarcodes
+                            ? $"Passed: {_rows.Count} rows checked, all barcodes and printed numbers match the CSV"
+                            : $"Passed: {_rows.Count} rows checked, all printed values match the CSV (no barcodes)";
                 }
                 if (misreads > 0) headline += $" (ignored {Plural(misreads, "misread", "misreads")} in another symbology)";
                 return (outcome, headline);
@@ -567,9 +827,11 @@ public static class CsvVerifier
 
             return report(outcome, headline, _rows.Count, lanes, examples) with
             {
+                NotCheckedReason = outcome == VerificationOutcome.NotChecked ? NotCheckedReasons.NothingVerifiable : null,
                 StaticBarcodes = StaticBarcodes,
                 FixedBarcodes = fixedBarcodes,
-                Notes = fixedBarcodes.Where(f => f.ConfirmedBy is not null).Select(f => f.Message).ToList(),
+                Notes = fixedBarcodes.Where(f => f.ConfirmedBy is not null).Select(f => f.Message)
+                    .Concat(_grid ? new[] { GridNote } : Array.Empty<string>()).ToList(),
                 OutcomeIfFixedConfirmed = release ? withoutFixed.Outcome : null,
                 HeadlineIfFixedConfirmed = release ? withoutFixed.Headline : null,
                 HeadlineWithoutFixed = unconfirmed.Count > 0 && !release ? withoutFixed.Headline : null,
@@ -587,9 +849,19 @@ public static class CsvVerifier
 
     private sealed class Tally
     {
-        public Tally(int lane) => Lane = lane;
+        public Tally(int lane, string barcodeColumn, string valueColumn)
+        {
+            Lane = lane;
+            BarcodeColumn = barcodeColumn;
+            ValueColumn = valueColumn;
+        }
         public int Lane { get; }
-        public int Expected, Ok, Wrong, NotRead, TextWrong, TextNotRead;
+        public string BarcodeColumn { get; }
+        public string ValueColumn { get; }
+        public bool HasBarcodes { get; init; }
+        public bool JobHasBarcodes { get; init; }
+        public IReadOnlyList<string> Types { get; init; } = Array.Empty<string>();
+        public int Expected, Ok, Wrong, NotRead, TextOk, TextWrong, TextNotRead;
         public Dictionary<string, int> WrongColumns { get; } = new();
         public Dictionary<string, int> TextColumns { get; } = new();
 
@@ -597,7 +869,19 @@ public static class CsvVerifier
             d.Count == 0 ? null : d.OrderByDescending(p => p.Value).ThenBy(p => p.Key).Select(p => (p.Key, p.Value)).First();
 
         public bool NeverRead => Expected > 0 && NotRead == Expected;
-        public bool IsBlocking => Wrong > 0 || TextWrong > 0 || NeverRead;
+        public bool IsBlocking => Wrong > 0 || TextWrong > 0;
+
+        public LaneVerifiedBy VerifiedBy
+        {
+            get
+            {
+                var need = Math.Min(RowsToDetermineType, Expected);
+                var barcode = HasBarcodes && Ok > 0 && Ok >= need;
+                var text = TextOk > 0 && TextOk >= need;
+                return barcode && text ? LaneVerifiedBy.Both : barcode ? LaneVerifiedBy.Barcode
+                    : text ? LaneVerifiedBy.Text : LaneVerifiedBy.NotChecked;
+            }
+        }
 
         public string Summary
         {
@@ -605,15 +889,26 @@ public static class CsvVerifier
             {
                 var prefix = $"lane {Lane}: ";
                 if (Expected == 0) return prefix + "covered on every checked row";
-                if (NeverRead) return prefix + "no barcode found";
                 if (Wrong > 0)
                 {
                     return Top(WrongColumns) is { } c
-                        ? prefix + $"{c.Count}/{Expected} barcodes contain {c.Column}, expected Kolom_{Lane}"
-                        : prefix + $"{Wrong}/{Expected} barcodes do not match Kolom_{Lane}";
+                        ? prefix + $"{c.Count}/{Expected} barcodes contain {c.Column}, expected {BarcodeColumn}"
+                        : prefix + $"{Wrong}/{Expected} barcodes do not match {BarcodeColumn}";
                 }
-                if (TextWrong > 0 && Top(TextColumns) is { } tc)
-                    return prefix + $"{tc.Count}/{Expected} printed numbers show {tc.Column}, expected Kolom_{Lane}";
+                if (TextWrong > 0)
+                {
+                    return Top(TextColumns) is { } tc
+                        ? prefix + $"{tc.Count}/{Expected} printed numbers show {tc.Column}, expected {ValueColumn}"
+                        : prefix + $"{TextWrong}/{Expected} printed numbers differ from {ValueColumn}";
+                }
+                if (VerifiedBy == LaneVerifiedBy.NotChecked)
+                    return prefix + "not checked: no barcode or printed value matches the CSV";
+                if (!HasBarcodes)
+                {
+                    var text = new List<string> { $"{TextOk}/{Expected} printed values OK" };
+                    if (TextNotRead > 0) text.Add(Plural(TextNotRead, "printed number", "printed numbers") + " not found");
+                    return prefix + (JobHasBarcodes ? "no barcode found, " : "") + string.Join(", ", text);
+                }
                 var parts = new List<string> { $"{Ok}/{Expected} OK" };
                 if (NotRead > 0) parts.Add(Plural(NotRead, "barcode", "barcodes") + " not read");
                 if (TextNotRead > 0) parts.Add(Plural(TextNotRead, "printed number", "printed numbers") + " not found");
@@ -622,6 +917,12 @@ public static class CsvVerifier
         }
 
         public LaneFinding ToFinding() =>
-            new(Lane, Ok, Wrong, NotRead, TextWrong, TextNotRead, Top(WrongColumns)?.Column, Summary);
+            new(Lane, Ok, Wrong, NotRead, TextWrong, TextNotRead, Top(WrongColumns)?.Column, Summary)
+            {
+                Symbologies = Types,
+                VerifiedBy = Expected == 0 ? LaneVerifiedBy.NotChecked : VerifiedBy,
+                NotCheckedReason = Expected > 0 && VerifiedBy == LaneVerifiedBy.NotChecked && !IsBlocking
+                    ? NotCheckedReasons.NothingVerifiable : null
+            };
     }
 }

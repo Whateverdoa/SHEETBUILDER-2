@@ -21,10 +21,16 @@ public sealed class PdfPageInspector : IPageInspector
     private const int FirstPassDpi = 200;
     private const int RetryDpi = 300;
 
+    /// <summary>
+    /// Every Esko Dynamic Barcodes type ZXing.Net reads reliably (design 2026-12-04). MSI and Laetus Pharmacode are
+    /// left out on purpose: without start/stop pattern or check digit they read die-lines and stripes as codes.
+    /// </summary>
     private static readonly BarcodeFormat[] Formats =
     {
         BarcodeFormat.QR_CODE, BarcodeFormat.DATA_MATRIX, BarcodeFormat.CODE_128,
-        BarcodeFormat.CODABAR, BarcodeFormat.EAN_13, BarcodeFormat.EAN_8, BarcodeFormat.UPC_A
+        BarcodeFormat.CODABAR, BarcodeFormat.EAN_13, BarcodeFormat.EAN_8, BarcodeFormat.UPC_A,
+        BarcodeFormat.UPC_E, BarcodeFormat.CODE_39, BarcodeFormat.CODE_93, BarcodeFormat.ITF,
+        BarcodeFormat.RSS_14, BarcodeFormat.RSS_EXPANDED, BarcodeFormat.PDF_417
     };
 
     private readonly byte[] _pdfBytes;
@@ -54,13 +60,14 @@ public sealed class PdfPageInspector : IPageInspector
 
         var possible = PossibleFormats(formats);
         var barcodes = new List<DecodedBarcode>();
-        using (var bmp = Render(pageNumber, FirstPassDpi))
+        if (possible.Length > 0)
         {
+            using var bmp = Render(pageNumber, FirstPassDpi);
             foreach (var r in CreateReader(possible).DecodeMultiple(bmp) ?? Array.Empty<Result>())
                 AddResult(barcodes, r, bmp, FirstPassDpi, 0);
         }
 
-        if (retryBands is { Count: > 0 })
+        if (retryBands is { Count: > 0 } && possible.Length > 0)
         {
             using var bmp = Render(pageNumber, RetryDpi);
             foreach (var (left, right) in retryBands)
@@ -89,9 +96,38 @@ public sealed class PdfPageInspector : IPageInspector
         Conversion.ToImage(_pdfBytes, page: pageNumber - 1, options: new RenderOptions(Dpi: dpi));
 #pragma warning restore CA1416
 
+    /// <summary>
+    /// The page rendered once at the first-pass resolution and decoded by one reader per supported symbology,
+    /// so a lenient reader cannot claim another type's barcode. Identical results of two readers are kept once.
+    /// </summary>
+    public PageReading Discover(int pageNumber)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (pageNumber < 1 || pageNumber > PageCount)
+            throw new ArgumentOutOfRangeException(nameof(pageNumber), pageNumber, $"Page must be 1..{PageCount}.");
+
+        var page = _doc.GetPage(pageNumber);
+        var frame = PageFrame.For(page);
+        var barcodes = new List<DecodedBarcode>();
+        using (var bmp = Render(pageNumber, FirstPassDpi))
+        {
+            foreach (var format in Formats)
+                foreach (var r in CreateReader(new[] { format }).DecodeMultiple(bmp) ?? Array.Empty<Result>())
+                    AddResult(barcodes, r, bmp, FirstPassDpi, 0);
+        }
+        var unique = barcodes
+            .GroupBy(b => (b.Value, b.Format, X: MathF.Round(b.CentreX / 2f)))
+            .Select(g => g.First())
+            .ToList();
+        return new PageReading(pageNumber, frame.RenderedWidth, unique, ExtractText(page, frame));
+    }
+
+    /// <summary>null decodes every supported symbology; an empty list decodes none (text only);
+    /// a list with no known name decodes every supported one (older callers).</summary>
     private static BarcodeFormat[] PossibleFormats(IReadOnlyCollection<string>? names)
     {
         if (names is null) return Formats;
+        if (names.Count == 0) return Array.Empty<BarcodeFormat>();
         var chosen = Formats.Where(f => names.Contains(f.ToString())).ToArray();
         return chosen.Length > 0 ? chosen : Formats;
     }

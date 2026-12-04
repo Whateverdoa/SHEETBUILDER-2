@@ -241,19 +241,21 @@ public class CsvVerifierTests
     }
 
     [Fact]
-    public void LaneNeverRead_Blocks()
+    public void LaneNeverRead_IsRetried_ThenAWarningCheckedByText()
     {
+        // Stage 1: a lane without barcodes no longer blocks on its own; its printed values are checked instead.
         var csv = RealLike();
         var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: k => k == 3 ? null : V(p, k)));
 
         var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
-        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
-        Assert.Equal("lane 3: no barcode found", report.Lanes[2].Summary);
-        Assert.Equal("Blocked: lane 3: no barcode found", report.Headline);
+        Assert.Equal(VerificationOutcome.PassedWithWarnings, report.Outcome);
+        Assert.Equal("lane 3: no barcode found, 20/20 printed values OK", report.Lanes[2].Summary);
+        Assert.Equal("Passed with warnings: 20 rows checked, 20 barcodes not read", report.Headline);
         Assert.Equal(20, report.Lanes[2].NotRead);
         // the missing lane was retried, with a band to the right of lane 2
-        Assert.All(pages.Calls.Where(c => c.Bands is not null), c => Assert.Equal(400f, Assert.Single(c.Bands!).Left));
+        // lane 3's centre now comes from its printed numbers (x 505), so the band starts between lane 2 (300) and it
+        Assert.All(pages.Calls.Where(c => c.Bands is not null), c => Assert.InRange(Assert.Single(c.Bands!).Left, 395f, 410f));
         Assert.Equal(20, pages.Calls.Count(c => c.Bands is not null));
     }
 
@@ -417,15 +419,17 @@ public class CsvVerifierTests
     }
 
     [Fact]
-    public void Examples_LaneNeverReadCountsAsBlocking()
+    public void Examples_LaneWithNothingToCompare_AreWarningsNotBlocking()
     {
+        // No printed values anywhere and no barcode in lane 3: lanes 1-2 are verified by barcode, lane 3 is not checked.
         var csv = RealLike();
         var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: k => k == 3 ? null : V(p, k), text: _ => null));
 
         var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
 
-        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
-        Assert.All(report.Examples, e => Assert.Equal("not-read", e.Kind));
+        Assert.Equal(VerificationOutcome.PassedWithWarnings, report.Outcome);
+        Assert.Equal(LaneVerifiedBy.NotChecked, report.Lanes[2].VerifiedBy);
+        Assert.All(report.Examples, e => Assert.Contains(e.Kind, new[] { "not-read", "text-not-read" }));
     }
 
     [Fact]
@@ -1068,4 +1072,240 @@ public class CsvVerifierTests
         Assert.Equal("Passed: 20 rows checked, all barcodes and printed numbers match the CSV"
             + " (ignored 2 misreads in another symbology)", report.HeadlineIfFixedConfirmed);
     }
+
+    // ---------- Stage 1 (2026-12-04): determine the barcode first, text-only lanes, parts, url payloads ----------
+
+    // A CSV with named columns per lane; cells(r, k) returns the lane's cells in header order.
+    private static VerificationCsv NamedCsv(string[] laneColumns, int rows, int lanes, Func<int, int, string[]> cells)
+    {
+        var sb = new StringBuilder(string.Join(",", Enumerable.Range(1, lanes).SelectMany(k => laneColumns.Select(c => $"{c}_{k}"))));
+        sb.Append('\n');
+        for (var r = 1; r <= rows; r++)
+            sb.Append(string.Join(",", Enumerable.Range(1, lanes).SelectMany(k => cells(r, k)))).Append('\n');
+        var path = Path.Combine(Path.GetTempPath(), $"verif-{Guid.NewGuid():N}.csv");
+        File.WriteAllText(path, sb.ToString());
+        return VerificationCsv.Load(path);
+    }
+
+    private static bool Cover(int r) => r == 1 || r == 21;
+
+    [Fact]
+    public void LaneFindings_NameTheDeterminedTypeAndEvidence()
+    {
+        var report = CsvVerifier.Verify(RealLike(), new FakePages(40, (p, _) => Page(p, 3)), VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.All(report.Lanes, l =>
+        {
+            Assert.Equal(new[] { "Code128" }, l.Symbologies);
+            Assert.Equal(LaneVerifiedBy.Both, l.VerifiedBy);
+            Assert.Null(l.NotCheckedReason);
+        });
+    }
+
+    [Fact]
+    public void TextOnlyJob_PassesVerifiedByText()
+    {
+        var report = CsvVerifier.Verify(RealLike(), new FakePages(40, (p, _) => Page(p, 3, barcode: _ => null)),
+            VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.All(report.Lanes, l => { Assert.Equal(LaneVerifiedBy.Text, l.VerifiedBy); Assert.Empty(l.Symbologies); Assert.Equal(0, l.NotRead); });
+    }
+
+    [Fact]
+    public void TextOnlyLane_WrongValueAtTheTextPosition_Blocks()
+    {
+        // Row 36 shows another number of the same shape where lane 1's number belongs (a wrong digit).
+        var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: _ => null,
+            text: k => p == 36 && k == 1 ? (1_001_000 + p).ToString() : V(p, k)));
+
+        var report = CsvVerifier.Verify(RealLike(), pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal(1, report.Lanes[0].TextWrong);
+        Assert.Contains(report.Examples, e => e.Row == 36 && e.Lane == 1 && e.Kind == "text-wrong");
+    }
+
+    [Fact]
+    public void LaneWithoutBarcodeWhileOthersHaveOne_WarnsAndIsVerifiedByText()
+    {
+        var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: k => k == 3 ? null : V(p, k)));
+
+        var report = CsvVerifier.Verify(RealLike(), pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.PassedWithWarnings, report.Outcome);
+        Assert.Equal(LaneVerifiedBy.Text, report.Lanes[2].VerifiedBy);
+        Assert.StartsWith("lane 3: no barcode found", report.Lanes[2].Summary);
+    }
+
+    [Fact]
+    public void LaneWithNothingToCompare_IsNotChecked_JobPassesWithWarnings()
+    {
+        var pages = new FakePages(40, (p, _) => Page(p, 3, barcode: k => k == 3 ? null : V(p, k), text: k => k == 3 ? null : V(p, k)));
+
+        var report = CsvVerifier.Verify(RealLike(), pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.PassedWithWarnings, report.Outcome);
+        Assert.Equal(LaneVerifiedBy.NotChecked, report.Lanes[2].VerifiedBy);
+        Assert.NotNull(report.Lanes[2].NotCheckedReason);
+        Assert.Contains("lane 3 not checked", report.Headline);
+    }
+
+    [Fact]
+    public void NoLaneVerifiable_IsNotChecked()
+    {
+        // The first row's values are on the page (ownership holds), every other row shows nothing usable.
+        var pages = new FakePages(40, (p, _) => p == 2 ? Page(p, 3, barcode: _ => null) : Page(p, 3, barcode: _ => null, text: _ => null));
+
+        var report = CsvVerifier.Verify(RealLike(), pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.NotChecked, report.Outcome);
+        Assert.Equal(NotCheckedReasons.NothingVerifiable, report.NotCheckedReason);
+        Assert.StartsWith("Not checked:", report.Headline);
+    }
+
+    [Fact]
+    public void TypeMatchingOnTwoRowsOnly_DoesNotBecomeTheLaneType()
+    {
+        // A lenient reader decodes lane 1's value on two rows; the lane is still a text lane, not a barcode lane.
+        var pages = new FakePages(40, (p, _) =>
+        {
+            var page = Page(p, 3, barcode: _ => null);
+            return p is 3 or 4 ? page with { Barcodes = new[] { new DecodedBarcode(V(p, 1), "CODABAR", 100) } } : page;
+        });
+
+        var report = CsvVerifier.Verify(RealLike(), pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Empty(report.Lanes[0].Symbologies);
+        Assert.Equal(LaneVerifiedBy.Text, report.Lanes[0].VerifiedBy);
+    }
+
+    [Fact]
+    public void Discovery_TriesEveryTypeOnAtMostTenRows_ThenReadsWithTheDeterminedType()
+    {
+        var pages = new FakePages(40, (p, _) => Page(p, 3));
+
+        CsvVerifier.Verify(RealLike(), pages, VerificationMode.Rolls, Options);
+
+        var determined = pages.Calls.Where(c => c.Formats is { Count: 1 } f && f.Contains("Code128") && c.Bands is null).ToList();
+        Assert.Equal(10, determined.Count); // 20 checked rows: 10 discovery rows, the other 10 with the determined type
+        Assert.Equal(RealLikeCheckedRows.Skip(10), determined.Select(c => c.Page).OrderBy(x => x));
+    }
+
+    [Fact]
+    public void ValuePrintedInParts_Passes()
+    {
+        var csv = NamedCsv(new[] { "Kolom", "hoofdtekst", "pdf", "datum" }, 40, 2,
+            (r, k) => new[] { $"P{r:D3}{k} - {k}.03.27", $"P{r:D3}{k}", Cover(r) ? "stans.pdf" : "leeg.pdf", $"{k}.03.27" });
+        var pages = new FakePages(40, (p, _) => new PageReading(p, 800, Array.Empty<DecodedBarcode>(),
+            Enumerable.Range(1, 2).SelectMany(k => new[] { new TextRun($"P{p:D3}{k}", Centres[k - 1]), new TextRun($"{k}.03.27", Centres[k - 1] + 10) }).ToList()));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal("Passed with warnings: 20 rows checked, 1 roll text warning", report.Headline); // no roll texts in the fixture
+        Assert.All(report.Lanes, l => Assert.Equal(LaneVerifiedBy.Text, l.VerifiedBy));
+    }
+
+    [Fact]
+    public void ValuePrintedInParts_LanesSwapped_Blocks()
+    {
+        var csv = NamedCsv(new[] { "Kolom", "pdf" }, 40, 2,
+            (r, k) => new[] { $"P{r:D3}{k} - {k}.03.27", Cover(r) ? "stans.pdf" : "leeg.pdf" });
+        // Lane 1 prints lane 2's parts and vice versa.
+        var pages = new FakePages(40, (p, _) => new PageReading(p, 800, Array.Empty<DecodedBarcode>(),
+            Enumerable.Range(1, 2).SelectMany(k => { var o = 3 - k; return new[] { new TextRun($"P{p:D3}{o}", Centres[k - 1]), new TextRun($"{o}.03.27", Centres[k - 1] + 10) }; }).ToList()));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.True(report.Lanes[0].TextWrong > 0);
+    }
+
+    [Fact]
+    public void FirstRowSharesOnlyADateWithThePage_DoesNotBelong()
+    {
+        var csv = NamedCsv(new[] { "Kolom", "pdf" }, 40, 1, (r, _) => new[] { $"H{r:D3} - 18.03.27", Cover(r) ? "stans.pdf" : "leeg.pdf" });
+        var pages = new FakePages(40, (p, _) => new PageReading(p, 800, Array.Empty<DecodedBarcode>(),
+            new[] { new TextRun($"P{p:D3}", 100), new TextRun("18.03.27", 110) }));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.StartsWith("CSV does not belong to this PDF", report.Headline);
+    }
+
+    private static VerificationCsv UrlCsv() => NamedCsv(new[] { "Kolom", "url", "pdf", "omschrijving" }, 40, 2,
+        (r, k) => new[] { $"C{r:D3}{k}", $"https://x.nl/q/C{r:D3}{k}", Cover(r) ? "stans.pdf" : "leeg.pdf", "" });
+
+    private static PageReading UrlPage(int p, Func<int, string>? url = null) => new(p, 800,
+        Enumerable.Range(1, 2).Select(k => new DecodedBarcode(url?.Invoke(k) ?? $"https://x.nl/q/C{p:D3}{k}", "QR_CODE", Centres[k - 1])).ToList(),
+        Enumerable.Range(1, 2).Select(k => new TextRun($"C{p:D3}{k}", Centres[k - 1] + 5)).ToList());
+
+    [Fact]
+    public void QrHoldsTheUrlColumn_Passes()
+    {
+        var report = CsvVerifier.Verify(UrlCsv(), new FakePages(40, (p, _) => UrlPage(p)), VerificationMode.Rolls, Options);
+
+        // The fixture has no roll texts: the CSV-level warning is the only one.
+        Assert.Equal("Passed with warnings: 20 rows checked, 1 roll text warning", report.Headline);
+        Assert.All(report.Lanes, l => Assert.Equal(LaneVerifiedBy.Both, l.VerifiedBy));
+    }
+
+    [Fact]
+    public void QrWithWrongUrl_TextRight_Blocks()
+    {
+        // url shifted by one row: the printed code is right, the QR is not.
+        var pages = new FakePages(40, (p, _) => UrlPage(p, k => p == 2 ? $"https://x.nl/q/C{p:D3}{k}" : $"https://x.nl/q/C{p - 1:D3}{k}"));
+
+        var report = CsvVerifier.Verify(UrlCsv(), pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.True(report.Lanes[0].Wrong > 0);
+    }
+
+    [Fact]
+    public void BarcodeWiredToAnotherColumnOnEveryRow_Blocks_EvenThoughTheTextIsRight()
+    {
+        var csv = NamedCsv(new[] { "Kolom", "hoofdtekst", "pdf" }, 40, 2,
+            (r, k) => new[] { $"K{r:D3}{k}", $"H{r:D3}{k}", Cover(r) ? "stans.pdf" : "leeg.pdf" });
+        var pages = new FakePages(40, (p, _) => new PageReading(p, 800,
+            Enumerable.Range(1, 2).Select(k => new DecodedBarcode($"H{p:D3}{k}", "CODE_128", Centres[k - 1])).ToList(),
+            Enumerable.Range(1, 2).Select(k => new TextRun($"K{p:D3}{k}", Centres[k - 1] + 5)).ToList()));
+
+        var report = CsvVerifier.Verify(csv, pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.Equal("hoofdtekst_1", report.Lanes[0].ContainsColumn);
+    }
+
+    // A sticker sheet: 4 lanes in 2 rows of 2 (lanes 1 and 3 share a column, as do 2 and 4; Kerstman A23129).
+    private static readonly float[] GridX = { 100, 300, 100, 300 };
+
+    private static PageReading GridPage(int p, Func<int, string>? barcode = null) => new(p, 800,
+        Enumerable.Range(1, 4).Select(k => new DecodedBarcode(barcode?.Invoke(k) ?? V(p, k), "QR_CODE", GridX[k - 1])).ToList(),
+        Enumerable.Range(1, 4).Select(k => new TextRun(V(p, k), GridX[k - 1] + 5)).ToList());
+
+    [Fact]
+    public void GridLayout_ValuesAreCheckedPerPage_AndTheReportSaysSo()
+    {
+        var report = CsvVerifier.Verify(RealLike(4), new FakePages(40, (p, _) => GridPage(p)), VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Passed, report.Outcome);
+        Assert.Contains(report.Notes, n => n.StartsWith("labels in a grid"));
+        Assert.All(report.Lanes, l => Assert.Equal(20, l.Ok));
+    }
+
+    [Fact]
+    public void GridLayout_ValuesOfAnotherRow_Block()
+    {
+        var pages = new FakePages(40, (p, _) => p == 2 ? GridPage(p) : GridPage(p, k => V(p - 1, k)));
+
+        var report = CsvVerifier.Verify(RealLike(4), pages, VerificationMode.Rolls, Options);
+
+        Assert.Equal(VerificationOutcome.Blocked, report.Outcome);
+        Assert.All(report.Lanes, l => Assert.True(l.Wrong > 0));
+    }
 }
+

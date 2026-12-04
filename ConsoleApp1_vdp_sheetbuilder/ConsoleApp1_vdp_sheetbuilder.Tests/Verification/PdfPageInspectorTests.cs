@@ -297,6 +297,53 @@ public class PdfPageInspectorTests : IDisposable
         var only = Assert.Single(r.Barcodes);
         Assert.Equal("D2640001", only.Value);
     }
+    private static void DrawCode39(PdfDocument doc, PdfCanvas canvas, string value, float x, float y)
+    {
+        var bc = new Barcode39(doc);
+        bc.SetCode(value); bc.SetBarHeight(40); bc.SetX(1.2f); bc.SetFont(null);
+        canvas.AddXObjectAt(bc.CreateFormXObject(ColorConstants.BLACK, null, doc), x, y);
+    }
+
+    [Fact]
+    public void Read_DecodesCode39()
+    {
+        var path = Fixture((doc, canvas) => DrawCode39(doc, canvas, "LUT001", 60, 300));
+        using var inspector = Open(path);
+        Assert.Contains(inspector.Read(1).Barcodes, b => b.Value == "LUT001" && b.Format == "CODE_39");
+    }
+
+    [Fact]
+    public void Read_WithEmptyFormats_DecodesNoBarcodes_ButStillReadsText()
+    {
+        var path = Fixture((doc, canvas) =>
+        {
+            DrawCode128(doc, canvas, "D2640001", 50, 300);
+            canvas.BeginText().SetFontAndSize(iText.Kernel.Font.PdfFontFactory.CreateFont(), 12).MoveText(50, 200).ShowText("71000").EndText();
+        });
+        using var inspector = Open(path);
+        var r = inspector.Read(1, null, Array.Empty<string>());
+        Assert.Empty(r.Barcodes);
+        Assert.Contains(r.Text, t => t.Text == "71000");
+    }
+
+    [Fact]
+    public void Discover_FindsEverySymbologyOnThePage()
+    {
+        var path = Fixture((doc, canvas) =>
+        {
+            DrawCode128(doc, canvas, "D2640001", 30, 300);
+            DrawCode39(doc, canvas, "LUT001", 300, 300);
+            var ean = new BarcodeEAN(doc);
+            ean.SetCodeType(BarcodeEAN.EAN8); ean.SetCode("32732238"); ean.SetBarHeight(40); ean.SetX(1.2f); ean.SetFont(null);
+            canvas.AddXObjectAt(ean.CreateFormXObject(ColorConstants.BLACK, null, doc), 60, 120);
+        });
+        using var inspector = Open(path);
+        var formats = inspector.Discover(1).Barcodes.Select(b => (b.Format, b.Value)).Distinct().ToList();
+        Assert.Contains(("CODE_128", "D2640001"), formats);
+        Assert.Contains(("CODE_39", "LUT001"), formats);
+        Assert.Contains(("EAN_8", "32732238"), formats);
+    }
+
     // Draws text one glyph per BeginText/ShowText/EndText, as Esko does for Etiflex numbers: each glyph at its
     // natural advance plus extraGap, along the text matrix direction (a, b); up is (-b, a).
     private static void DrawPerGlyph(PdfCanvas canvas, string text, float x, float y, float size,

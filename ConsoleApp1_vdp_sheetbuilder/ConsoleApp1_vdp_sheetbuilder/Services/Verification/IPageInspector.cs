@@ -12,6 +12,12 @@ public interface IPageInspector : IDisposable
     /// </summary>
     PageReading Read(int pageNumber, IReadOnlyList<(float Left, float Right)>? retryBands = null,
         IReadOnlyCollection<string>? formats = null);
+
+    /// <summary>
+    /// Reads a page to determine which barcode types it carries: one reader per supported symbology, so a lenient
+    /// reader cannot claim another type's barcode. Slower than <see cref="Read"/>; used on a few rows per lane.
+    /// </summary>
+    PageReading Discover(int pageNumber) => Read(pageNumber);
 }
 
 public interface IPageInspectorFactory

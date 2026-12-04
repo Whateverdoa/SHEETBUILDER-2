@@ -8,7 +8,29 @@ public enum VerificationOutcome { Passed, PassedWithWarnings, Blocked, NotChecke
 /// printed numbers. ContainsColumn is the CSV column (e.g. "Kolom_1") most of the lane's wrong barcodes equal.
 /// </summary>
 public record LaneFinding(
-    int Lane, int Ok, int Wrong, int NotRead, int TextWrong, int TextNotRead, string? ContainsColumn, string Summary);
+    int Lane, int Ok, int Wrong, int NotRead, int TextWrong, int TextNotRead, string? ContainsColumn, string Summary)
+{
+    /// <summary>Barcode types determined for this lane (decoded values matched the CSV on enough rows); empty for text-only lanes.</summary>
+    public IReadOnlyList<string> Symbologies { get; init; } = Array.Empty<string>();
+
+    /// <summary>What verified the lane. Reports stored before Stage 1 read back as Barcode.</summary>
+    public LaneVerifiedBy VerifiedBy { get; init; } = LaneVerifiedBy.Barcode;
+
+    /// <summary>Why the lane could not be checked (only when <see cref="VerifiedBy"/> is NotChecked).</summary>
+    public string? NotCheckedReason { get; init; }
+
+    // Records compare lists by reference; two equal reports must compare equal (parallel vs sequential runs).
+    public virtual bool Equals(LaneFinding? other) =>
+        other is not null && Lane == other.Lane && Ok == other.Ok && Wrong == other.Wrong && NotRead == other.NotRead
+        && TextWrong == other.TextWrong && TextNotRead == other.TextNotRead && ContainsColumn == other.ContainsColumn
+        && Summary == other.Summary && VerifiedBy == other.VerifiedBy && NotCheckedReason == other.NotCheckedReason
+        && Symbologies.SequenceEqual(other.Symbologies);
+
+    public override int GetHashCode() => HashCode.Combine(Lane, Ok, Wrong, NotRead, Summary, VerifiedBy);
+}
+
+/// <summary>Evidence a lane was verified with.</summary>
+public enum LaneVerifiedBy { Barcode, Text, Both, NotChecked }
 
 /// <summary>One problem on one row and lane. Kind: wrong, not-read, text-wrong, text-not-read.</summary>
 public record RowProblem(int Row, int Lane, string Expected, string? Actual, string Kind);
