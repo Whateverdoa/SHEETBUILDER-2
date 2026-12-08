@@ -353,6 +353,8 @@ public class ReportService : IReportService
         Verification.NotCheckedReasons.NoCsv => "no CSV chosen",
         Verification.NotCheckedReasons.UnknownLayout => "CSV layout not recognised",
         Verification.NotCheckedReasons.DfNaarCsv => "df_naar_csv CSV",
+        Verification.DfNaarCsvVerifier.LegacyReason => "df_naar_csv without closing-label pairs",
+        Verification.DfNaarCsvVerifier.IncompleteReason => "df_naar_csv without enough verifiable evidence",
         Verification.NotCheckedReasons.NothingVerifiable => "nothing verifiable",
         Verification.NotCheckedReasons.Shadow => "Shadow (checked in the background)",
         _ => "other / before Stage 1"

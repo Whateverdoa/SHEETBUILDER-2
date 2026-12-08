@@ -16,6 +16,7 @@ public sealed record CsvCell(int Lane, string Column, string Value);
 public sealed record CsvReadResult(CsvLayout Layout, VerificationCsv? Csv, string? ReasonCode, string? Headline)
 {
     public bool IsSupported => Csv is not null;
+    public DfNaarCsvData? DfNaarCsv { get; init; }
 }
 
 /// <summary>Stable codes for why a job was not checked (aggregated in reports; display text is separate).</summary>
@@ -115,7 +116,9 @@ public sealed class VerificationCsv
     /// Reads the file and recognises its layout. Throws for an unreadable or empty file (the caller fails closed);
     /// a readable file whose header is not a supported layout returns the reason instead.
     /// </summary>
-    public static CsvReadResult Read(string path)
+    public static CsvReadResult Read(string path) => Read(path, includeDfNaarCsvData: false);
+
+    public static CsvReadResult Read(string path, bool includeDfNaarCsvData)
     {
         var text = File.ReadAllText(path, Encoding.UTF8).TrimStart('﻿');
         var firstLineEnd = text.IndexOfAny(new[] { '\r', '\n' });
@@ -149,7 +152,10 @@ public sealed class VerificationCsv
 
         if (byLane.Values.All(IsDfNaarCsvLane))
             return new CsvReadResult(CsvLayout.DfNaarCsv, null, NotCheckedReasons.DfNaarCsv,
-                "Not checked: df_naar_csv CSV (pdf, omschrijving, Artnr, sluitbarcode per lane) is not supported by the check yet");
+                "Not checked: df_naar_csv CSV (pdf, omschrijving, Artnr, sluitbarcode per lane) is not supported by the check yet")
+            {
+                DfNaarCsv = includeDfNaarCsvData ? new DfNaarCsvData(header, rows) : null
+            };
 
         var lanes = new Lane[byLane.Count];
         foreach (var (k, columns) in byLane)

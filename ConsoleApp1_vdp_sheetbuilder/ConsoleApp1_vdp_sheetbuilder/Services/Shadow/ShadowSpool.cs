@@ -14,6 +14,8 @@ public class ShadowOptions
     public string ApiToken { get; set; } = string.Empty;
     /// <summary>False pauses the background worker (tests drive <see cref="ShadowProcessor"/> themselves).</summary>
     public bool WorkerEnabled { get; set; } = true;
+    /// <summary>Opt in to the advisory df_naar_csv roll checks in the Shadow worker.</summary>
+    public bool DfNaarCsvEnabled { get; set; }
     public int PollSeconds { get; set; } = 5;
     /// <summary>A claim older than this is taken to belong to a crashed worker and is put back in the queue.</summary>
     public int LeaseMinutes { get; set; } = 30;

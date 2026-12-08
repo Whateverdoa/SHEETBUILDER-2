@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 using Microsoft.Extensions.Options;
 
@@ -11,6 +12,9 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services.Shadow;
 /// </summary>
 public sealed class ShadowProcessor
 {
+    private static readonly Regex CermOrder = new(@"^(?:[A-Z]-?)?[0-9]{5,8}$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     private readonly ShadowSpool _spool;
     private readonly VerificationOptions _verification;
     private readonly ShadowOptions _options;
@@ -124,11 +128,20 @@ public sealed class ShadowProcessor
         CsvReadResult read;
         try
         {
-            read = VerificationCsv.Read(snapshot);
+            read = VerificationCsv.Read(snapshot,
+                includeDfNaarCsvData: _options.DfNaarCsvEnabled && m.Policy == VerificationPolicy.Shadow);
         }
         catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
         {
             return ShadowResult.Completed(m, Ended(VerificationOutcome.Blocked, $"CSV could not be read: {e.Message}"), _clock.GetUtcNow());
+        }
+        if (read.DfNaarCsv is { } dfNaarCsv)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var pages = _inspectors.Open(pdf);
+            var advisory = DfNaarCsvVerifier.Verify(dfNaarCsv, pages, OrderNumberFrom(relative), _verification, ct)
+                with { CsvPath = relative };
+            return ShadowResult.Completed(m, advisory, _clock.GetUtcNow());
         }
         if (read.Csv is null)
             return ShadowResult.Completed(m, Ended(VerificationOutcome.NotChecked, read.Headline!, read.ReasonCode), _clock.GetUtcNow());
@@ -150,6 +163,15 @@ public sealed class ShadowProcessor
         var report = CsvVerifier.Verify(read.Csv, () => _inspectors.Open(pdf), VerificationMode.Rolls, _verification,
             maxDegreeOfParallelism: 1, approvals: approvals) with { CsvPath = relative };
         return ShadowResult.Completed(m, report, _clock.GetUtcNow());
+    }
+
+    private static string? OrderNumberFrom(string csvPath)
+    {
+        var segments = csvPath.Split('/');
+        if (segments.Length != 5 || !segments[3].Equals("csv", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var number = segments[2].Split('_', 2)[0];
+        return CermOrder.IsMatch(number) ? number : null;
     }
 }
 

@@ -316,6 +316,38 @@ public sealed class VerificationPipelineTests : IDisposable
         Assert.Equal(("Skipped", "csv-not-found"), (entry.Status, entry.ReasonCode));
     }
 
+    [Theory]
+    [InlineData(true, "Blocked")]
+    [InlineData(false, "NotChecked")]
+    public async Task Shadow_DfNaarCsvOptIn_AdvisesOnMismatch_AndKeepsDownloadAvailable(bool enabled, string expected)
+    {
+        const string relativeCsv = "Klant/Formaat/J1/csv/J1_vdp1.csv";
+        File.WriteAllText(Path.Combine(_cermRoot, relativeCsv),
+            "pdf_1,omschrijving_1,Artnr_1,sluitbarcode_1,etiketnummer_1\n" +
+            "sluitetiket_rol_1.pdf,Testartikel | Rol 1 | 1 etiketten,,96385074,\n" +
+            "artwork.pdf,,ART,96385074,001001\n" +
+            "sluitetiket_rol_1.pdf,Testartikel | Rol 1 | 1 etiketten,,96385074,\n");
+        await using var app = ShadowApp(extra: new Dictionary<string, string?>
+        {
+            ["Shadow:DfNaarCsvEnabled"] = enabled ? "true" : "false",
+        });
+        using var client = app.CreateClient();
+
+        var start = await StartAsync(client, Form(MatchingPdf(), "J1_vdp1.pdf", relativeCsv, "Off"));
+        Assert.Equal("Completed", (await WaitForEndAsync(client, start.JobId!)).Stage);
+        using var before = await client.GetAsync($"/api/pdf/jobs/{start.JobId}/download");
+        Assert.Equal(HttpStatusCode.OK, before.StatusCode);
+
+        Assert.True(await ProcessShadowOnce(app));
+
+        var entry = (await ShadowEntry(client, start.JobId!))!;
+        Assert.Equal(("Completed", expected), (entry.Status, entry.Outcome));
+        Assert.Equal(enabled, entry.WouldBlock);
+        using var after = await client.GetAsync($"/api/pdf/jobs/{start.JobId}/download");
+        Assert.Equal(HttpStatusCode.OK, after.StatusCode);
+        Assert.Equal("NotChecked", (await Stored(app, start.JobId!))!.Outcome);
+    }
+
     [Fact]
     public async Task Shadow_CermUnavailable_IsRetried_ThenFailed_JobUnaffected()
     {
