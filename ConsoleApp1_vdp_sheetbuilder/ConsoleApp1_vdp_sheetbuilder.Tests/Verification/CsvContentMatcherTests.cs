@@ -49,6 +49,22 @@ public class CsvContentMatcherTests : IDisposable
     }
 
     [Fact]
+    public void Match_GridLayoutWithFewerColumnsThanLanes_MatchesAnyLane()
+    {
+        // 8-lane CSV printed as a 2 x 4 grid: only 2 x-columns per page, so the lane formula does not apply.
+        var header = string.Join(",", Enumerable.Range(1, 8).Select(k => $"Kolom_{k}"));
+        var a = Csv("a.csv", header, string.Join(",", Enumerable.Range(1, 8).Select(k => $"V{k}")));
+        using var pages = new FakePages(3, p => new PageReading(p, 800f,
+            Enumerable.Range(1, 8).Select(k => new DecodedBarcode($"V{k}", "QR_CODE", k % 2 == 1 ? 200f : 600f)).ToArray(),
+            Array.Empty<TextRun>()));
+
+        var r = Run(pages, _options, a);
+
+        Assert.Equal(ContentVerdict.Confirmed, r.Verdict);
+        Assert.Equal(24, r.Samples[0].Matched);
+    }
+
+    [Fact]
     public void Match_NoBarcodes_UsesNumericText_IsConfirmed()
     {
         var a = Csv("a.csv", Header, "100001,x.pdf,200001,x.pdf");
@@ -150,6 +166,13 @@ public class CsvContentMatcherTests : IDisposable
         Assert.Equal(ContentVerdict.Mismatch, Check("a20435-blauw-vdp1.pdf", "neg-a20435-blauw-with-groen.csv").Verdict);
         Assert.Equal(ContentVerdict.Confirmed, Check("a20435-blauw-vdp1.pdf", "a20435-blauw-vdp1.csv").Verdict);
         Assert.Equal(ContentVerdict.Confirmed, Check("a20975-nummering.pdf", "a20975-nummering.csv").Verdict);
+        // A5 sticker sheet: 8-lane CSV printed as a grid with 4 x-columns, so values match in any lane.
+        Assert.Equal(ContentVerdict.Confirmed, Check("a23129-kerstman.pdf", "a23129-kerstman.csv").Verdict);
+        // url_1 shifted one row: every sampled URL is still in the CSV, only at another row. R4 compares value
+        // sets, not rows, so it confirms this CSV; the full check then blocks the job on the row shift.
+        Assert.Equal(ContentVerdict.Confirmed, Check("a23129-kerstman.pdf", "neg-a23129-url-shifted.csv").Verdict);
+        // A different job's CSV next to the kerstman PDF is still a mismatch.
+        Assert.Equal(ContentVerdict.Mismatch, Check("a23129-kerstman.pdf", "a20435-blauw-vdp1.csv").Verdict);
     }
 
     private sealed class RealJobFactAttribute : FactAttribute

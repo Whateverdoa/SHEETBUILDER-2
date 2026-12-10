@@ -14,12 +14,20 @@ public sealed record ContentMatchResult(ContentVerdict Verdict, string? CsvPath,
 
 /// <summary>
 /// R4: samples pages 1, 2 and the last page of a PDF and decides which candidate CSV the content belongs to.
-/// A sampled value counts for a candidate only when it is in the value set of the lane its horizontal position
-/// maps to, using the candidate's own lane count.
+/// When a page's sampled values stand in as many x-columns as the candidate has lanes, a value counts for the
+/// candidate only when it is in the value set of the lane its horizontal position maps to. Otherwise (a grid
+/// layout such as an A5 sticker sheet, or a page with fewer or more columns) a value counts when it is in any
+/// lane of the candidate.
 /// </summary>
 public static class CsvContentMatcher
 {
     private const int MinSampled = 3;
+    /// <summary>
+    /// Two CentreX values belong to the same x-column when they are at most this fraction of a lane width
+    /// (PageWidth / laneCount) apart. A quarter lane absorbs the small drift of one lane's barcodes and
+    /// centred text, while columns of neighbouring lanes, a full lane width apart, stay separate.
+    /// </summary>
+    private const float ColumnTolerance = 0.25f;
     private static readonly Regex LaneColumn = new(@"_(?<k>\d+)$", RegexOptions.CultureInvariant);
 
     private sealed record Value(int Page, string Text, float CentreX, float PageWidth);
@@ -53,9 +61,14 @@ public static class CsvContentMatcher
         {
             var matched = 0;
             var perPage = values.GroupBy(v => v.Page).ToDictionary(g => g.Key, g => (Total: g.Count(), Hit: 0));
+            var laneRuleOn = values.GroupBy(v => v.Page)
+                .ToDictionary(g => g.Key, g => ColumnCount(g, c.LaneCount) == c.LaneCount);
             foreach (var v in values)
             {
-                if (!c.Lanes[LaneOf(v, c.LaneCount) - 1].Contains(v.Text)) continue;
+                var hit = laneRuleOn[v.Page]
+                    ? c.Lanes[LaneOf(v, c.LaneCount) - 1].Contains(v.Text)
+                    : c.Lanes.Any(lane => lane.Contains(v.Text));
+                if (!hit) continue;
                 matched++;
                 var p = perPage[v.Page];
                 perPage[v.Page] = (p.Total, p.Hit + 1);
@@ -75,6 +88,18 @@ public static class CsvContentMatcher
         if (everyPageMatches && distinct >= 2)
             return new ContentMatchResult(ContentVerdict.Combined, null, samples);
         return new ContentMatchResult(ContentVerdict.Mismatch, null, samples);
+    }
+
+    /// <summary>Counts the x-columns the values of one page stand in (see <see cref="ColumnTolerance"/>).</summary>
+    private static int ColumnCount(IEnumerable<Value> page, int laneCount)
+    {
+        var xs = page.Select(v => v.CentreX).Order().ToList();
+        if (xs.Count == 0) return 0;
+        var gap = page.First().PageWidth / laneCount * ColumnTolerance;
+        var columns = 1;
+        for (var i = 1; i < xs.Count; i++)
+            if (xs[i] - xs[i - 1] > gap) columns++;
+        return columns;
     }
 
     private static int LaneOf(Value v, int laneCount)
