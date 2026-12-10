@@ -32,11 +32,30 @@ public class ShadowOptions
 
 public enum ShadowStageResult { Staged, SpoolFull, Failed }
 
+/// <summary>Who chose the CSV sent with an upload (form field csvSource).</summary>
+public static class CsvSources
+{
+    /// <summary>The upload screen located the CSV itself (by name): Shadow treats it as a name pick.</summary>
+    public const string Lookup = "lookup";
+    /// <summary>The operator picked the CSV; also the value for a missing or unknown source.</summary>
+    public const string Operator = "operator";
+
+    public static string Normalize(string? source) =>
+        string.Equals(source?.Trim(), Lookup, StringComparison.OrdinalIgnoreCase) ? Lookup : Operator;
+}
+
 /// <summary>A queued job: the input staged at imposition and what is known about its CSV.</summary>
 public sealed record ShadowManifest(
     string JobId, string FileName, string? CsvPath, VerificationPolicy Policy, DateTimeOffset CreatedAt,
     int Attempts = 0, DateTimeOffset? NotBefore = null, string? ClaimToken = null, DateTimeOffset? ClaimedAt = null,
-    string? LastReason = null);
+    string? LastReason = null)
+{
+    /// <summary>
+    /// Who chose <see cref="CsvPath"/> (<see cref="CsvSources"/>). Null (manifests written before this field) and
+    /// unknown values mean operator.
+    /// </summary>
+    public string? CsvSource { get; init; }
+}
 
 /// <summary>A worker's hold on one job; only the holder of the current token can publish its result.</summary>
 public sealed record ShadowClaim(ShadowManifest Manifest);
@@ -113,10 +132,14 @@ public sealed class ShadowSpool
     /// Hands a finished job to the Shadow worker: moves the uploaded PDF into the spool (it would otherwise be deleted)
     /// and publishes a ready manifest. A full spool records the job as Skipped and leaves the source to its caller.
     /// </summary>
-    public ShadowStageResult Stage(string jobId, string sourcePdf, string fileName, string? csvPath, VerificationPolicy policy)
+    public ShadowStageResult Stage(string jobId, string sourcePdf, string fileName, string? csvPath, VerificationPolicy policy,
+        string? csvSource = null)
     {
         EnsureFolders();
-        var manifest = new ShadowManifest(jobId, fileName, csvPath, policy, Now);
+        var manifest = new ShadowManifest(jobId, fileName, csvPath, policy, Now)
+        {
+            CsvSource = csvPath is null ? null : CsvSources.Normalize(csvSource)
+        };
         var active = Directory.EnumerateFiles(Queue, "*.json").Count() + Directory.EnumerateFiles(Running, "*.json").Count();
         if (active >= _options.MaxQueued)
         {

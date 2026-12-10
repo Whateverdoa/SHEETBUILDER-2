@@ -248,6 +248,9 @@ export class ApiClient {
     formData.append('order', request.order)
     if (request.csvPath) {
       formData.append('csvPath', request.csvPath)
+      if (request.csvSource) {
+        formData.append('csvSource', request.csvSource)
+      }
     }
     if (request.verificationMode) {
       formData.append('verificationMode', request.verificationMode)
@@ -607,6 +610,7 @@ export class ApiClient {
       request.order,
       request.verificationMode ?? '',
       request.csvPath ?? '',
+      request.csvSource ?? '',
     ]
 
     return parts.join('|')

@@ -52,6 +52,35 @@ public class ShadowSpoolTests : IDisposable
         Assert.Equal(("job1", "Queued", "A12345_01 x VDP-1.pdf"), (entry.JobId, entry.Status, entry.FileName));
     }
 
+    [Theory]
+    [InlineData("lookup", "lookup")]
+    [InlineData("LOOKUP", "lookup")]
+    [InlineData("operator", "operator")]
+    [InlineData(null, "operator")]
+    [InlineData("whatever", "operator")]
+    public void Stage_RecordsWhoChoseTheCsv_UnknownIsOperator(string? source, string expected)
+    {
+        var spool = Spool();
+        spool.Stage("job1", Source(), "a.pdf", "/cerm/K/F/A1/csv/x.csv", VerificationPolicy.Shadow, source);
+
+        Assert.Equal(expected, spool.TryClaimNext()!.Manifest.CsvSource);
+    }
+
+    [Fact]
+    public void Manifest_WrittenBeforeCsvSource_ReadsAsNoSource()
+    {
+        var spool = Spool();
+        Directory.CreateDirectory(Path.Combine(_root, "queue"));
+        File.WriteAllText(Path.Combine(_root, "queue", "old.json"),
+            """{"jobId":"old","fileName":"a.pdf","csvPath":"K/F/A1/csv/x.csv","policy":"Shadow","createdAt":"2026-12-01T00:00:00+00:00","attempts":0}""");
+
+        var claim = spool.TryClaimNext()!;
+
+        Assert.Equal("old", claim.Manifest.JobId);
+        Assert.Null(claim.Manifest.CsvSource);               // the processor treats it as operator
+        Assert.Equal(CsvSources.Operator, CsvSources.Normalize(claim.Manifest.CsvSource));
+    }
+
     [Fact]
     public void Stage_WhenTheSpoolIsFull_SkipsAndRecordsIt()
     {

@@ -5,8 +5,8 @@ using Microsoft.Extensions.Options;
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Shadow;
 
 /// <summary>
-/// Runs one Shadow job at a time, outside the request path: finds the CSV (the one the operator chose, else a unique
-/// match on Cerm), snapshots it privately, verifies the staged PDF in Rolls mode and publishes the advisory result.
+/// Runs one Shadow job at a time, outside the request path: finds the CSV (the one the operator chose; else the one
+/// the upload screen located, or a match on Cerm, confirmed by content (R4)), snapshots it privately, verifies the staged PDF in Rolls mode and publishes the advisory result.
 /// An unreachable Cerm share is retried with a growing delay; everything else ends the job (Completed, Skipped or
 /// Failed). Nothing here touches the job's own record or download.
 /// </summary>
@@ -100,14 +100,21 @@ public sealed class ShadowProcessor
         CsvChoice choice;
         var unconfirmed = false;                 // picked by name or folder, R4 unavailable: a Blocked is downgraded
         ContentSample? mismatch = null;          // R4 rejected the name pick (D1), unless it is a df_naar_csv CSV
+        string? uploaded = null;                 // the CSV sent with the upload, resolved inside the Cerm root
         if (m.CsvPath is { } chosen)
         {
             if (!Directory.Exists(root)) throw new TransientException("cerm-unavailable", $"Cerm folder not available: {root}");
             if (CermBrowser.ResolveCsvPath(root, chosen) is not { } resolved)
                 return ShadowResult.Skipped(m, "csv-invalid", "The chosen CSV is not a .csv inside the Cerm folder.", now);
             if (!File.Exists(resolved)) return ShadowResult.Skipped(m, "csv-missing", "The chosen CSV no longer exists.", now);
-            csv = resolved;
-            var rel = Rel(resolved);
+            uploaded = resolved;
+        }
+
+        if (uploaded is not null && CsvSources.Normalize(m.CsvSource) == CsvSources.Operator)
+        {
+            // The operator's own choice (at upload or on a recheck): verified as given, no content check.
+            csv = uploaded;
+            var rel = Rel(uploaded);
             choice = new CsvChoice("operator",
                 new[] { new CsvCandidate(rel, 0, CsvNameTokens.ParseCsv(Path.GetFileName(rel)).Run) },
                 Array.Empty<ContentSample>(), null, null);
@@ -115,13 +122,30 @@ public sealed class ShadowProcessor
         else
         {
             var lookup = await Task.Run(() => CsvLocator.Locate(m.FileName, _verification, _index, ct), ct);
-            var namePick = lookup.Status == "found" && lookup.CsvPath is { } found ? CermBrowser.ResolveCsvPath(root, found) : null;
-            if (namePick is null && lookup.Status != "ambiguous")
+            var located = lookup.Status == "found" && lookup.CsvPath is { } found ? CermBrowser.ResolveCsvPath(root, found) : null;
+            string? namePick;
+            string lookupChosenBy;
+            if (uploaded is not null)
             {
-                if (CsvLocator.IsUnavailable(lookup)) throw new TransientException("cerm-unavailable", lookup.Message);
-                return ShadowResult.Skipped(m, "csv-not-found", lookup.Message, now);
+                // The upload screen located this CSV by name: it is the name pick, whatever Locate says now; the
+                // scored list (for R4 and the report) comes from Locate, with the pick first.
+                namePick = uploaded;
+                lookupChosenBy = located == uploaded ? lookup.ChosenBy ?? "name" : "name";
+                var uploadedRel = Rel(uploaded);
+                var pick = lookup.Scored.FirstOrDefault(c => c.Path == uploadedRel)
+                           ?? new CsvCandidate(uploadedRel, 0, CsvNameTokens.ParseCsv(Path.GetFileName(uploadedRel)).Run);
+                lookup = lookup with { Scored = lookup.Scored.Where(c => c.Path != uploadedRel).Prepend(pick).ToList() };
             }
-            var lookupChosenBy = lookup.ChosenBy ?? "name";
+            else
+            {
+                namePick = located;
+                if (namePick is null && lookup.Status != "ambiguous")
+                {
+                    if (CsvLocator.IsUnavailable(lookup)) throw new TransientException("cerm-unavailable", lookup.Message);
+                    return ShadowResult.Skipped(m, "csv-not-found", lookup.Message, now);
+                }
+                lookupChosenBy = lookup.ChosenBy ?? "name";
+            }
 
             if (!_verification.ContentPickEnabled)
             {

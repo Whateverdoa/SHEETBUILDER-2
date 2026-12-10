@@ -8,12 +8,14 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
 {
     public interface IPdfProcessingService
     {
+        // csvSource: who chose csvPath ("lookup" or "operator", see Shadow.CsvSources); only Shadow uses it.
         Task<PdfProcessingResponse> ProcessPdfAsync(IFormFile pdfFile, int rotationAngle, string order,
-            string? csvPath, VerificationMode mode);
+            string? csvPath, VerificationMode mode, string? csvSource = null);
         Task<PdfProcessingResponse> ProcessPdfWithProgress(IFormFile pdfFile, int rotationAngle, string order, string jobId,
-            IProgressService progressService, string? csvPath, VerificationMode mode);
+            IProgressService progressService, string? csvPath, VerificationMode mode, string? csvSource = null);
         Task<PdfProcessingResponse> ProcessPdfWithProgressFromPath(string sourceFilePath, string originalFileName, int rotationAngle,
-            string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode);
+            string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode,
+            string? csvSource = null);
     }
 
     /// <summary>
@@ -47,27 +49,28 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         }
 
         public async Task<PdfProcessingResponse> ProcessPdfAsync(IFormFile pdfFile, int rotationAngle, string order,
-            string? csvPath, VerificationMode mode)
+            string? csvPath, VerificationMode mode, string? csvSource = null)
         {
             var sourceFilePath = await SaveUploadAsync(pdfFile);
             var jobId = Guid.NewGuid().ToString("N")[..12];
             return await ImposeAsync(sourceFilePath, pdfFile.FileName, rotationAngle, order, jobId, progress: null,
-                csvPath, mode, "PDF processed and optimized successfully!");
+                csvPath, mode, "PDF processed and optimized successfully!", csvSource);
         }
 
         public async Task<PdfProcessingResponse> ProcessPdfWithProgress(IFormFile pdfFile, int rotationAngle, string order, string jobId,
-            IProgressService progressService, string? csvPath, VerificationMode mode)
+            IProgressService progressService, string? csvPath, VerificationMode mode, string? csvSource = null)
         {
             var sourceFilePath = await SaveUploadAsync(pdfFile);
             return await ImposeAsync(sourceFilePath, pdfFile.FileName, rotationAngle, order, jobId, new JobProgress(progressService, jobId),
-                csvPath, mode, "PDF processed and optimized successfully with real-time progress!");
+                csvPath, mode, "PDF processed and optimized successfully with real-time progress!", csvSource);
         }
 
         public Task<PdfProcessingResponse> ProcessPdfWithProgressFromPath(string sourceFilePath, string originalFileName, int rotationAngle,
-            string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode)
+            string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode,
+            string? csvSource = null)
         {
             return ImposeAsync(sourceFilePath, originalFileName, rotationAngle, order, jobId, new JobProgress(progressService, jobId),
-                csvPath, mode, "PDF processed and optimized successfully with real-time progress!");
+                csvPath, mode, "PDF processed and optimized successfully with real-time progress!", csvSource);
         }
 
         private async Task<string> SaveUploadAsync(IFormFile pdfFile)
@@ -84,7 +87,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         /// then deletes the source.
         /// </summary>
         private async Task<PdfProcessingResponse> ImposeAsync(string sourceFilePath, string originalFileName, int rotationAngle,
-            string order, string jobId, JobProgress? progress, string? csvPath, VerificationMode mode, string successMessage)
+            string order, string jobId, JobProgress? progress, string? csvPath, VerificationMode mode, string successMessage,
+            string? csvSource)
         {
             var stopwatch = Stopwatch.StartNew();
             var response = new PdfProcessingResponse();
@@ -152,7 +156,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 response.Verification = report;
                 response.StoredFileName = storedFileName;
                 response.DownloadLocked = report.Outcome == VerificationOutcome.Blocked;
-                if (shadow) StageForShadow(jobId, sourceFilePath, originalFileName, csvPath);
+                if (shadow) StageForShadow(jobId, sourceFilePath, originalFileName, csvPath, csvSource);
 
                 progress?.Stage(ProcessingStage.Finalizing, "Preparing download and cleanup...");
 
@@ -186,7 +190,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         /// Hands the uploaded PDF to the Shadow worker once the output is registered. Never fails the job: a full spool
         /// or a staging error is recorded for the coverage report and the source is cleaned up as usual.
         /// </summary>
-        private void StageForShadow(string jobId, string sourceFilePath, string originalFileName, string? csvPath)
+        private void StageForShadow(string jobId, string sourceFilePath, string originalFileName, string? csvPath, string? csvSource)
         {
             if (_shadow is null)
             {
@@ -195,7 +199,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             }
             try
             {
-                var staged = _shadow.Stage(jobId, sourceFilePath, originalFileName, csvPath, VerificationPolicy.Shadow);
+                var staged = _shadow.Stage(jobId, sourceFilePath, originalFileName, csvPath, VerificationPolicy.Shadow, csvSource);
                 _logger.LogInformation("Shadow job {JobId}: {Staged}", jobId, staged);
             }
             catch (Exception ex)

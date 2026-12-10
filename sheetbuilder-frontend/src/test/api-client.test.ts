@@ -446,6 +446,24 @@ describe('ApiClient Upload', () => {
       expect(formData.get('rotationAngle')).toBe('180')
     })
 
+    it('sends csvSource with csvPath, so the server knows a self-located CSV from an operator pick', async () => {
+      const request = createRequest({ csvPath: '/Volumes/Cerm/x VDP_1.csv', csvSource: 'lookup' })
+      const startSpy = vi
+        .spyOn(internalClient, 'startProgressUpload')
+        .mockResolvedValue({ success: true, jobId: 'job-1', result: blockedResult } as StartProcessingResponse)
+
+      await apiClient.processPdf(request, progressCallback)
+
+      const formData = startSpy.mock.calls[0][1]
+      expect(formData.get('csvPath')).toBe('/Volumes/Cerm/x VDP_1.csv')
+      expect(formData.get('csvSource')).toBe('lookup')
+    })
+
+    it('fingerprint differs by CSV source', () => {
+      const lookup = internalClient.computeFingerprint(createRequest({ csvPath: 'a/b.csv', csvSource: 'lookup' }))
+      expect(internalClient.computeFingerprint(createRequest({ csvPath: 'a/b.csv', csvSource: 'operator' }))).not.toBe(lookup)
+    })
+
     it('omits csvPath when no CSV was chosen but still sends the mode', async () => {
       const request = createRequest({ verificationMode: 'Rolls' })
       const startSpy = vi
@@ -456,6 +474,7 @@ describe('ApiClient Upload', () => {
 
       const formData = startSpy.mock.calls[0][1]
       expect(formData.has('csvPath')).toBe(false)
+      expect(formData.has('csvSource')).toBe(false)
       expect(formData.get('verificationMode')).toBe('Rolls')
     })
 

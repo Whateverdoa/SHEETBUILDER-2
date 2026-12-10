@@ -14,6 +14,7 @@ import type {
   ChunkProgress,
   PdfProcessingResponse,
   VerificationMode,
+  CsvSource,
 } from '../../types'
 import toast from 'react-hot-toast'
 
@@ -43,7 +44,7 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
   const [isCancelled, setIsCancelled] = useState(false)
   // csvPath is kept so a retry is checked against the same CSV after the queue (and its lookups) are cleared.
   const [failedFiles, setFailedFiles] = useState<
-    Array<{ file: File; error: unknown; retryCount: number; csvPath?: string }>
+    Array<{ file: File; error: unknown; retryCount: number; csvPath?: string; csvSource?: CsvSource }>
   >([])
   const [pickerFor, setPickerFor] = useState<File | null>(null)
   
@@ -129,7 +130,7 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
       verificationMode: watchedValues.verificationMode,
     }
     
-    for (const {file, retryCount, csvPath} of filesToRetry) {
+    for (const {file, retryCount, csvPath, csvSource} of filesToRetry) {
       if (retryCount < 3) { // Max 3 retry attempts
         try {
           const request: PdfProcessingRequest = {
@@ -137,6 +138,7 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
             rotationAngle: retryData.rotationAngle,
             order: retryData.order,
             csvPath,
+            csvSource,
             verificationMode: retryData.verificationMode,
           }
           
@@ -151,7 +153,7 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
           onProcessingComplete?.(response)
         } catch (err) {
           console.error(`Retry failed for ${file.name}:`, err)
-          setFailedFiles(prev => [...prev, { file, error: err, retryCount: retryCount + 1, csvPath }])
+          setFailedFiles(prev => [...prev, { file, error: err, retryCount: retryCount + 1, csvPath, csvSource }])
           toast.error(`Retry failed: ${file.name}`)
         }
       } else {
@@ -255,13 +257,14 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
         if (checking && csv.get(file)?.status === 'loading') {
           setCurrentStage(`Waiting for CSV lookup of ${file.name}…`)
         }
-        const csvPath = checking ? await csv.resolveCsvPath(file) : undefined
+        const { csvPath, csvSource } = (checking ? await csv.resolveCsv(file) : undefined) ?? {}
 
         const request: PdfProcessingRequest = {
           pdfFile: file,
           rotationAngle: data.rotationAngle,
           order: data.order,
           csvPath,
+          csvSource,
           verificationMode: data.verificationMode,
         }
 
@@ -291,7 +294,7 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
           console.error(`💥 Error processing ${file.name}:`, err)
           toast.error(`Failed to process ${file.name}`)
           results.push(buildFailureResponse(file.name, err))
-          setFailedFiles(prev => [...prev, { file, error: err, retryCount: 0, csvPath }])
+          setFailedFiles(prev => [...prev, { file, error: err, retryCount: 0, csvPath, csvSource }])
           setCompletedCount(prev => prev + 1) // Count failed files too
         }
 

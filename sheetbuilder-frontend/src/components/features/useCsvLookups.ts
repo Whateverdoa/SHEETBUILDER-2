@@ -1,12 +1,15 @@
 import { useCallback, useRef, useState } from 'react'
 import { apiClient } from '../../services'
-import type { CermEntry, CsvLookupResult } from '../../types'
+import type { CermEntry, CsvLookupResult, CsvSource } from '../../types'
 
 /** CSV state of one queued file. */
 export type CsvFileState =
   | { status: 'loading' }
-  /** csvPath is sent with the upload; display is the path relative to the Cerm root. */
-  | { status: 'found'; csvPath: string; display: string }
+  /**
+   * csvPath is sent with the upload; display is the path relative to the Cerm root. source: 'lookup' when the
+   * lookup found it by name, 'operator' when the operator picked it.
+   */
+  | { status: 'found'; csvPath: string; display: string; source: CsvSource }
   /** Not found, ambiguous or lookup error; the operator can pick a CSV starting in startFolder. */
   | { status: 'missing'; message: string; startFolder: string; candidates: string[] }
 
@@ -25,7 +28,7 @@ export const orderedCandidates = (result: CsvLookupResult): string[] =>
 
 const fromLookup = (result: CsvLookupResult): CsvFileState => {
   if (result.status === 'found' && result.csvPath) {
-    return { status: 'found', csvPath: result.csvPath, display: result.candidates[0] ?? result.csvPath }
+    return { status: 'found', csvPath: result.csvPath, display: result.candidates[0] ?? result.csvPath, source: 'lookup' }
   }
 
   const candidates = orderedCandidates(result)
@@ -91,18 +94,21 @@ export function useCsvLookups() {
 
   /** The operator picked a CSV on Cerm (path relative to the Cerm root). */
   const choose = useCallback((file: File, entry: CermEntry) => {
-    update(file, { status: 'found', csvPath: entry.relativePath, display: entry.relativePath })
+    update(file, { status: 'found', csvPath: entry.relativePath, display: entry.relativePath, source: 'operator' })
   }, [update])
 
   const get = useCallback((file: File) => statesRef.current.get(file), [])
 
-  /** Waits for a running lookup, then returns the CSV to send (undefined = not checked). */
-  const resolveCsvPath = useCallback(async (file: File): Promise<string | undefined> => {
-    const pending = pendingRef.current.get(file)
-    if (pending) await pending
-    const state = statesRef.current.get(file)
-    return state?.status === 'found' ? state.csvPath : undefined
-  }, [])
+  /** Waits for a running lookup, then returns the CSV to send and who chose it (undefined = not checked). */
+  const resolveCsv = useCallback(
+    async (file: File): Promise<{ csvPath: string; csvSource: CsvSource } | undefined> => {
+      const pending = pendingRef.current.get(file)
+      if (pending) await pending
+      const state = statesRef.current.get(file)
+      return state?.status === 'found' ? { csvPath: state.csvPath, csvSource: state.source } : undefined
+    },
+    []
+  )
 
-  return { sync, choose, get, resolveCsvPath }
+  return { sync, choose, get, resolveCsv }
 }

@@ -18,6 +18,12 @@ namespace ConsoleApp1_vdp_sheetbuilder.Models
         /// <summary>CSV to verify against: absolute, or relative to Verification:CermRoot. Must lie inside CermRoot.</summary>
         public string? CsvPath { get; set; }
 
+        /// <summary>
+        /// Who chose <see cref="CsvPath"/>: "lookup" (the upload screen located it by name; Shadow confirms it by
+        /// content) or "operator" (picked by hand). Missing or anything else means "operator" (older clients).
+        /// </summary>
+        public string? CsvSource { get; set; }
+
         /// <summary>Check mode for this job; null means Verification:DefaultMode.</summary>
         public VerificationMode? VerificationMode { get; set; }
 

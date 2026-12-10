@@ -10,8 +10,15 @@ export interface PdfProcessingRequest {
   order: 'Norm' | 'Rev'
   /** CSV to check against: absolute (from locate) or relative to the Cerm root (from browse). */
   csvPath?: string
+  /**
+   * Who chose csvPath: 'lookup' = the upload screen located it by name (the server confirms it by content),
+   * 'operator' = the operator picked it. Absent = 'operator' on the server.
+   */
+  csvSource?: CsvSource
   verificationMode?: VerificationMode
 }
+
+export type CsvSource = 'lookup' | 'operator'
 
 export interface LaneReport {
   lane: number

@@ -195,9 +195,9 @@ public class DownloadFileTests
 
     private sealed class StubPdfProcessingService : IPdfProcessingService
     {
-        public Task<PdfProcessingResponse> ProcessPdfAsync(IFormFile pdfFile, int rotationAngle, string order, string? csvPath, VerificationMode mode) => throw new NotImplementedException();
-        public Task<PdfProcessingResponse> ProcessPdfWithProgress(IFormFile pdfFile, int rotationAngle, string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode) => throw new NotImplementedException();
-        public Task<PdfProcessingResponse> ProcessPdfWithProgressFromPath(string sourceFilePath, string originalFileName, int rotationAngle, string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode) => throw new NotImplementedException();
+        public Task<PdfProcessingResponse> ProcessPdfAsync(IFormFile pdfFile, int rotationAngle, string order, string? csvPath, VerificationMode mode, string? csvSource = null) => throw new NotImplementedException();
+        public Task<PdfProcessingResponse> ProcessPdfWithProgress(IFormFile pdfFile, int rotationAngle, string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode, string? csvSource = null) => throw new NotImplementedException();
+        public Task<PdfProcessingResponse> ProcessPdfWithProgressFromPath(string sourceFilePath, string originalFileName, int rotationAngle, string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode, string? csvSource = null) => throw new NotImplementedException();
     }
 
     private sealed class StubProgressService : IProgressService

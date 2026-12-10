@@ -125,7 +125,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     request.RotationAngle,
                     request.Order,
                     csvPath,
-                    mode);
+                    mode,
+                    request.CsvSource);
 
                 if (result.Success)
                 {
@@ -258,6 +259,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     return StatusCode(500, new { success = false, message = "Failed to save uploaded file" });
                 }
 
+                var csvSource = request.CsvSource;
                 var originalFileName = request.PdfFile.FileName;
                 var rotationAngle = request.RotationAngle;
                 var order = request.Order;
@@ -277,7 +279,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                             jobId,
                             _progressService,
                             csvPath,
-                            mode);
+                            mode,
+                            csvSource);
 
                         if (!result.Success)
                         {

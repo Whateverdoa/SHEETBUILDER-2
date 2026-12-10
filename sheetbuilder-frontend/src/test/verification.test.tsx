@@ -465,10 +465,12 @@ describe('ProcessingForm CSV lookup', () => {
     const requests = processSpy.mock.calls.map(call => call[0])
     expect(requests[0]).toMatchObject({
       csvPath: found.csvPath,
+      csvSource: 'lookup',
       verificationMode: 'Rolls',
     })
     expect(requests[1]).toMatchObject({
       csvPath: 'Klant/F/A17291 job/csv/A17291 VDP_2.csv',
+      csvSource: 'operator',
       verificationMode: 'Rolls',
     })
   })
@@ -491,6 +493,7 @@ describe('ProcessingForm CSV lookup', () => {
     const request = processSpy.mock.calls[0][0]
     expect(request.verificationMode).toBe('Rolls')
     expect(request.csvPath).toBeUndefined()
+    expect(request.csvSource).toBeUndefined()
   })
 
   it('does not wait for the CSV lookup when the check is Off', async () => {

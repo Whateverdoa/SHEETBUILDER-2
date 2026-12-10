@@ -433,10 +433,10 @@ public sealed class VerificationPipelineTests : IDisposable
     }
 
     private async Task<(ShadowEntryDto Entry, HttpClient Client, string JobId)> RunShadowAsync(
-        SheetBuilderWebApplicationFactory app, string pdf, string fileName, string? csvPath = null)
+        SheetBuilderWebApplicationFactory app, string pdf, string fileName, string? csvPath = null, string? csvSource = null)
     {
         var client = app.CreateClient();
-        var start = await StartAsync(client, Form(pdf, fileName, csvPath));
+        var start = await StartAsync(client, Form(pdf, fileName, csvPath, csvSource: csvSource));
         Assert.Equal("Completed", (await WaitForEndAsync(client, start.JobId!)).Stage);
         Assert.True(await ProcessShadowOnce(app));
         return ((await ShadowEntry(client, start.JobId!))!, client, start.JobId!);
@@ -718,6 +718,95 @@ public sealed class VerificationPipelineTests : IDisposable
         Assert.Equal($"{JobCsvFolder}/{Job}_vdp1.csv", Assert.Single(report.CsvChoice.Candidates).Path);
     }
 
+    // ---------- C1: a CSV the upload screen located itself is a name pick, not an operator choice ----------
+
+    [Fact]
+    public async Task Shadow_LookupSourcedCsv_GoesThroughContentCheck_ChosenByNameContent()
+    {
+        var csv = WriteJobCsv($"{Job}_vdp1.csv");
+        await using var app = ShadowApp();
+
+        // The upload screen sends the absolute path its own lookup returned.
+        var (entry, client, _) = await RunShadowAsync(app, MatchingPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf", csv, "lookup");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Passed"), (entry.Status, entry.Outcome));
+        var choice = entry.Report!.CsvChoice!;
+        Assert.Equal("name+content", choice.ChosenBy);
+        var sample = Assert.Single(choice.Samples);
+        Assert.Equal(sample.Sampled, sample.Matched);
+        Assert.Equal($"{JobCsvFolder}/{Job}_vdp1.csv", entry.Report.CsvPath);
+        Assert.Equal(Pages, entry.Report.RowsChecked);
+    }
+
+    [Fact]
+    public async Task Shadow_LookupSourcedCsv_ContentMismatch_IsD1()
+    {
+        var csv = WriteJobCsv($"{Job}_vdp1.csv");
+        await using var app = ShadowApp();
+
+        var (entry, client, jobId) = await RunShadowAsync(app, OtherPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf", csv, "lookup");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Blocked", "csv-content-mismatch"), (entry.Status, entry.Outcome, entry.ReasonCode));
+        var report = entry.Report!;
+        Assert.Equal(0, report.RowsChecked);
+        Assert.Equal("name", report.CsvChoice!.ChosenBy);
+        Assert.Contains($"Picked: {JobCsvFolder}/{Job}_vdp1.csv (name; VDP 1, ", report.CsvChoice.OperatorMessage);
+        using var dl = await client.GetAsync($"/api/pdf/jobs/{jobId}/download");
+        Assert.Equal(HttpStatusCode.OK, dl.StatusCode);
+    }
+
+    [Fact]
+    public async Task Shadow_LookupSourcedCsv_UnconfirmedBlocked_IsDowngraded()
+    {
+        var csv = WriteJobCsv($"{Job}_vdp1.csv");
+        await using var app = ShadowApp(services: s => s.AddSingleton<IPageInspectorFactory, FirstOpenFailsFactory>());
+
+        var (entry, client, _) = await RunShadowAsync(app, MislinkedPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf", csv, "lookup");
+        using var _c = client;
+
+        // The safety rule applies: a self-located CSV the content check could not confirm never blocks.
+        Assert.Equal(("Completed", "NotChecked", "csv-unconfirmed"), (entry.Status, entry.Outcome, entry.ReasonCode));
+        Assert.Equal("name", entry.Report!.CsvChoice!.ChosenBy);
+    }
+
+    [Fact]
+    public async Task Shadow_LookupSourcedCsv_LocateNowDisagrees_UploadedPathStaysThePick()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv", Other);                  // what Locate picks by name today
+        WriteJobCsv($"{Job}_vdp2.csv");                         // what the upload screen sent
+        await using var app = ShadowApp();
+
+        var (entry, client, _) = await RunShadowAsync(app, MatchingPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf",
+            $"{JobCsvFolder}/{Job}_vdp2.csv", "lookup");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Passed"), (entry.Status, entry.Outcome));
+        var report = entry.Report!;
+        Assert.Equal($"{JobCsvFolder}/{Job}_vdp2.csv", report.CsvPath);
+        Assert.Equal("name+content", report.CsvChoice!.ChosenBy);
+        Assert.Equal($"{JobCsvFolder}/{Job}_vdp2.csv", report.CsvChoice.Candidates[0].Path);
+    }
+
+    [Theory]
+    [InlineData("operator")]
+    [InlineData("something-else")]
+    public async Task Shadow_OperatorSourcedCsv_StaysOperator(string csvSource)
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        await using var app = ShadowApp();
+
+        var (entry, client, _) = await RunShadowAsync(app, OtherPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf",
+            $"{JobCsvFolder}/{Job}_vdp1.csv", csvSource);
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Blocked"), (entry.Status, entry.Outcome));
+        Assert.Null(entry.ReasonCode);
+        Assert.Equal("operator", entry.Report!.CsvChoice!.ChosenBy);
+        Assert.Empty(entry.Report.CsvChoice.Samples);
+    }
+
     [Fact]
     public async Task Shadow_ContentPickOff_NamePickVerifiedAsBefore()
     {
@@ -760,7 +849,8 @@ public sealed class VerificationPipelineTests : IDisposable
         Assert.Equal(HttpStatusCode.OK, dl.StatusCode);
     }
 
-    private static MultipartFormDataContent Form(string pdfPath, string fileName, string? csvPath, string? mode = null)
+    private static MultipartFormDataContent Form(string pdfPath, string fileName, string? csvPath, string? mode = null,
+        string? csvSource = null)
     {
         var content = new MultipartFormDataContent();
         var file = new ByteArrayContent(File.ReadAllBytes(pdfPath));
@@ -770,6 +860,7 @@ public sealed class VerificationPipelineTests : IDisposable
         content.Add(new StringContent("Norm"), "order");
         if (csvPath != null) content.Add(new StringContent(csvPath), "csvPath");
         if (mode != null) content.Add(new StringContent(mode), "verificationMode");
+        if (csvSource != null) content.Add(new StringContent(csvSource), "csvSource");
         return content;
     }
 
