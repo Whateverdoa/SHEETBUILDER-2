@@ -244,7 +244,7 @@ public sealed class ShadowSpool
         return true;
     }
 
-    private const string MismatchReason = "csv-content-mismatch";
+    private const string MismatchReason = BlockReasons.CsvContentMismatch;
 
     /// <summary>True when the job's input PDF was kept after a csv-content-mismatch result.</summary>
     public bool HasKeptInput(string jobId) => File.Exists(InputPdf(jobId));
@@ -260,8 +260,9 @@ public sealed class ShadowSpool
         var previous = TryRead<ShadowResult>(ResultFile(jobId));
         var active = Directory.EnumerateFiles(Queue, "*.json").Count() + Directory.EnumerateFiles(Running, "*.json").Count();
         if (active >= _options.MaxQueued) return ShadowStageResult.SpoolFull;
+        // The job keeps its own age (reports and retention count from the upload, not the recheck).
         WriteAtomic(QueueFile(jobId), new ShadowManifest(jobId, previous?.FileName ?? jobId, relativeCsv,
-            VerificationPolicy.Shadow, Now));
+            VerificationPolicy.Shadow, previous?.CreatedAt ?? Now) { CsvSource = CsvSources.Operator });
         return ShadowStageResult.Staged;
     }
 

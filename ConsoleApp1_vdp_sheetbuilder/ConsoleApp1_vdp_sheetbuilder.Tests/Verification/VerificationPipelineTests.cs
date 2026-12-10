@@ -543,10 +543,17 @@ public sealed class VerificationPipelineTests : IDisposable
     [Theory]
     [InlineData("../x.csv")]
     [InlineData("/etc/passwd")]
+    [InlineData("/etc/x.csv")]
+    [InlineData("Klant/../../x.csv")]
+    [InlineData("{work}/x.csv")]
     [InlineData("C/F/J/csv/x.txt")]
     [InlineData("Klant/Formaat/A12345/csv/missing.csv")]
     public async Task Recheck_PathOutsideCerm_Is400_AndNothingIsQueued(string csvPath)
     {
+        // A real CSV just outside the Cerm root: "../x.csv", "Klant/../../x.csv" and the absolute path all reach
+        // it, so only the containment check can refuse them.
+        File.WriteAllText(Path.Combine(_work, "x.csv"), "Kolom_1,pdf_1\nX,leeg.pdf\n");
+        csvPath = csvPath.Replace("{work}", _work);
         WriteJobCsv($"{Job}_vdp1.csv", Other);
         await using var app = ShadowApp();
         var (entry, client, jobId) = await RunShadowAsync(app, MatchingPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf");

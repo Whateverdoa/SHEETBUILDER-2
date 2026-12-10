@@ -120,6 +120,23 @@ public class ShadowSpoolTests : IDisposable
     }
 
     [Fact]
+    public void Recheck_KeepsTheJobsCreatedAt_AndIsAnOperatorChoice()
+    {
+        var spool = Spool();
+        var created = _clock.Now;
+        var claim = StageAndClaim(spool, "job1");
+        spool.Publish(claim, MismatchResult(claim.Manifest, _clock.Now));
+        _clock.Now += TimeSpan.FromHours(3);
+
+        Assert.Equal(ShadowStageResult.Staged, spool.Recheck("job1", "K/F/A1/csv/other.csv"));
+
+        var manifest = spool.TryClaimNext()!.Manifest;
+        Assert.Equal(created, manifest.CreatedAt);              // the job's age, not the recheck time
+        Assert.Equal("K/F/A1/csv/other.csv", manifest.CsvPath);
+        Assert.Equal(CsvSources.Operator, CsvSources.Normalize(manifest.CsvSource));
+    }
+
+    [Fact]
     public void Spool_KeptInput_RemovedAfterKeepHours()
     {
         var spool = Spool(new ShadowOptions { KeepMismatchInputHours = 72 });
