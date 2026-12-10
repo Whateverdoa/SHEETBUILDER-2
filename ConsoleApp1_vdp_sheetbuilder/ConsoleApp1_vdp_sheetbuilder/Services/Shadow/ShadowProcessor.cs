@@ -94,7 +94,12 @@ public sealed class ShadowProcessor
         if (!File.Exists(pdf)) return ShadowResult.Failed(m, "input-missing", "The staged PDF is gone.", now);
 
         var root = _verification.CermRoot;
+        string Rel(string full) => Path.GetRelativePath(root, full).Replace('\\', '/');
+
         string csv;
+        CsvChoice choice;
+        var unconfirmed = false;                 // picked by name or folder, R4 unavailable: a Blocked is downgraded
+        ContentSample? mismatch = null;          // R4 rejected the name pick (D1), unless it is a df_naar_csv CSV
         if (m.CsvPath is { } chosen)
         {
             if (!Directory.Exists(root)) throw new TransientException("cerm-unavailable", $"Cerm folder not available: {root}");
@@ -102,30 +107,108 @@ public sealed class ShadowProcessor
                 return ShadowResult.Skipped(m, "csv-invalid", "The chosen CSV is not a .csv inside the Cerm folder.", now);
             if (!File.Exists(resolved)) return ShadowResult.Skipped(m, "csv-missing", "The chosen CSV no longer exists.", now);
             csv = resolved;
+            var rel = Rel(resolved);
+            choice = new CsvChoice("operator",
+                new[] { new CsvCandidate(rel, 0, CsvNameTokens.ParseCsv(Path.GetFileName(rel)).Run) },
+                Array.Empty<ContentSample>(), null, null);
         }
         else
         {
             var lookup = await Task.Run(() => CsvLocator.Locate(m.FileName, _verification, _index, ct), ct);
-            if (lookup.Status == "found" && lookup.CsvPath is { } found && CermBrowser.ResolveCsvPath(root, found) is { } inRoot)
-                csv = inRoot;
-            else if (lookup.Status == "ambiguous")
-                return ShadowResult.Skipped(m, "csv-ambiguous", lookup.Message, now);
-            else if (CsvLocator.IsUnavailable(lookup))
-                throw new TransientException("cerm-unavailable", lookup.Message);
-            else
+            var namePick = lookup.Status == "found" && lookup.CsvPath is { } found ? CermBrowser.ResolveCsvPath(root, found) : null;
+            if (namePick is null && lookup.Status != "ambiguous")
+            {
+                if (CsvLocator.IsUnavailable(lookup)) throw new TransientException("cerm-unavailable", lookup.Message);
                 return ShadowResult.Skipped(m, "csv-not-found", lookup.Message, now);
+            }
+            var lookupChosenBy = lookup.ChosenBy ?? "name";
+
+            if (!_verification.ContentPickEnabled)
+            {
+                if (namePick is null) return ShadowResult.Skipped(m, "csv-ambiguous", lookup.Message, now);
+                csv = namePick;
+                choice = new CsvChoice(lookupChosenBy, lookup.Scored, Array.Empty<ContentSample>(), null, null);
+            }
+            else
+            {
+                // R4 candidates: the name pick first, then the other scored CSVs; only paths inside the Cerm root.
+                var candidates = new List<(string RelativePath, string AbsolutePath)>();
+                if (namePick is not null) candidates.Add((Rel(namePick), namePick));
+                foreach (var c in lookup.Scored)
+                    if (CermBrowser.ResolveCsvPath(root, c.Path) is { } full && candidates.All(x => x.AbsolutePath != full))
+                        candidates.Add((Rel(full), full));
+
+                ct.ThrowIfCancellationRequested();
+                var content = MatchContent(m, pdf, candidates, ct);
+                var pickRel = namePick is null ? null : Rel(namePick);
+                CsvChoice Choice(string by, string? pointedTo = null) =>
+                    new(by, lookup.Scored, content.Samples, pointedTo, null);
+                string Listed(IEnumerable<string> paths) => string.Join(", ", paths);
+
+                switch (content.Verdict)
+                {
+                    case ContentVerdict.Confirmed when candidates.FirstOrDefault(c => c.RelativePath == content.CsvPath) is { AbsolutePath: not null } hit:
+                        csv = hit.AbsolutePath;
+                        choice = hit.RelativePath == pickRel ? Choice("name+content") : Choice("content", pickRel);
+                        break;
+                    case ContentVerdict.Ambiguous:
+                        return ShadowResult.Skipped(m, "csv-ambiguous",
+                            "Several candidate CSVs match this PDF: " +
+                            Listed(content.Samples.Where(Passes).Select(x => x.CsvPath)) + ".", now);
+                    case ContentVerdict.Combined:
+                    {
+                        var runs = Listed(content.Samples.Where(x => x.PagesMatched.Count > 0).Select(x => x.CsvPath));
+                        return ShadowResult.Completed(m, Ended(VerificationOutcome.NotChecked,
+                                $"Not checked: this PDF holds several runs ({runs})", NotCheckedReasons.CombinedPdf, null)
+                            with { CsvChoice = Choice("content") }, _clock.GetUtcNow());
+                    }
+                    case ContentVerdict.Mismatch when namePick is not null
+                                                      && content.Samples.FirstOrDefault(x => x.CsvPath == pickRel) is { } picked:
+                        csv = namePick;
+                        choice = Choice(lookupChosenBy);
+                        mismatch = picked;
+                        break;
+                    case ContentVerdict.Mismatch when namePick is null:
+                        return ShadowResult.Skipped(m, "csv-not-found",
+                            $"None of the {content.Samples.Count} candidate CSVs matches this PDF. " +
+                            $"Candidates: {Listed(content.Samples.Select(x => x.CsvPath))}.", now);
+                    default:
+                        // Unavailable (or a verdict without usable evidence on the pick): the name pick is verified
+                        // unconfirmed; without one, nothing can be chosen.
+                        if (namePick is null) return ShadowResult.Skipped(m, "csv-ambiguous", lookup.Message, now);
+                        csv = namePick;
+                        choice = Choice(lookupChosenBy);
+                        unconfirmed = true;
+                        break;
+                }
+            }
         }
 
         // Verify a private snapshot: the share may change while the job runs.
         var snapshot = _spool.InputCsv(m.JobId);
         File.Copy(csv, snapshot, overwrite: true);
-        var relative = Path.GetRelativePath(root, csv).Replace('\\', '/');
+        var relative = Rel(csv);
 
-        VerificationReport Ended(VerificationOutcome outcome, string headline, string? reason = null) =>
-            new VerificationReport(outcome, headline, VerificationMode.Rolls, 0, 0, 0, Array.Empty<LaneFinding>(),
-                Array.Empty<RowProblem>()) { NotCheckedReason = reason, CsvPath = relative };
+        // Every report carries the choice; a Blocked on an unconfirmed pick is downgraded (safety rule).
+        ShadowResult Done(VerificationReport report)
+        {
+            report = report with { CsvChoice = choice };
+            if (unconfirmed && report.Outcome == VerificationOutcome.Blocked)
+                report = report with
+                {
+                    Outcome = VerificationOutcome.NotChecked,
+                    Headline = $"Not checked: the CSV picked by {choice.ChosenBy} could not be confirmed by its content",
+                    NotCheckedReason = NotCheckedReasons.CsvUnconfirmed,
+                    Notes = report.Notes.Append(report.Headline).ToList(),
+                    OutcomeIfFixedConfirmed = null,
+                    HeadlineIfFixedConfirmed = null,
+                    HeadlineWithoutFixed = null,
+                };
+            return ShadowResult.Completed(m, report, _clock.GetUtcNow());
+        }
 
-        CsvReadResult read;
+        CsvReadResult? read = null;
+        Exception? unreadable = null;
         try
         {
             read = VerificationCsv.Read(snapshot,
@@ -133,18 +216,29 @@ public sealed class ShadowProcessor
         }
         catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
         {
-            return ShadowResult.Completed(m, Ended(VerificationOutcome.Blocked, $"CSV could not be read: {e.Message}"), _clock.GetUtcNow());
+            unreadable = e;
         }
-        if (read.DfNaarCsv is { } dfNaarCsv)
+
+        if (mismatch is { } sample)
         {
-            ct.ThrowIfCancellationRequested();
-            using var pages = _inspectors.Open(pdf);
-            var advisory = DfNaarCsvVerifier.Verify(dfNaarCsv, pages, OrderNumberFrom(relative), _verification, ct)
-                with { CsvPath = relative };
-            return ShadowResult.Completed(m, advisory, _clock.GetUtcNow());
+            if (read?.Layout != CsvLayout.DfNaarCsv)
+            {
+                // D1: the full check is not run on a CSV the content rejected.
+                var message = CsvChoiceMessages.Mismatch(choice, sample, m.FileName);
+                choice = choice with { OperatorMessage = message };
+                return Done(Ended(VerificationOutcome.Blocked, CsvChoiceMessages.MismatchWhat, null, relative)
+                    with { BlockReason = BlockReasons.CsvContentMismatch });
+            }
+            // df_naar_csv CSVs never get the D1 block: they stay on their own (advisory) path, with a note.
+            var note = $"Content check did not match the picked CSV ({sample.Matched} of {sample.Sampled} sampled values).";
+            var result = DfNaarCsvOrNotChecked(read, relative);
+            return Done(result with { Notes = result.Notes.Append(note).ToList() });
         }
-        if (read.Csv is null)
-            return ShadowResult.Completed(m, Ended(VerificationOutcome.NotChecked, read.Headline!, read.ReasonCode), _clock.GetUtcNow());
+
+        if (unreadable is not null)
+            return Done(Ended(VerificationOutcome.Blocked, $"CSV could not be read: {unreadable.Message}", null, relative));
+        if (read!.Csv is null)
+            return Done(DfNaarCsvOrNotChecked(read, relative));
 
         IReadOnlyCollection<FixedBarcodeApproval> approvals;
         try
@@ -162,7 +256,50 @@ public sealed class ShadowProcessor
         ct.ThrowIfCancellationRequested();
         var report = CsvVerifier.Verify(read.Csv, () => _inspectors.Open(pdf), VerificationMode.Rolls, _verification,
             maxDegreeOfParallelism: 1, approvals: approvals) with { CsvPath = relative };
-        return ShadowResult.Completed(m, report, _clock.GetUtcNow());
+        return Done(report);
+
+        VerificationReport DfNaarCsvOrNotChecked(CsvReadResult r, string csvPath)
+        {
+            if (r.DfNaarCsv is { } dfNaarCsv)
+            {
+                ct.ThrowIfCancellationRequested();
+                using var pages = _inspectors.Open(pdf);
+                return DfNaarCsvVerifier.Verify(dfNaarCsv, pages, OrderNumberFrom(csvPath), _verification, ct)
+                    with { CsvPath = csvPath };
+            }
+            return Ended(VerificationOutcome.NotChecked, r.Headline!, r.ReasonCode, csvPath);
+        }
+    }
+
+    private static VerificationReport Ended(VerificationOutcome outcome, string headline, string? reason, string? csvPath) =>
+        new(outcome, headline, VerificationMode.Rolls, 0, 0, 0, Array.Empty<LaneFinding>(), Array.Empty<RowProblem>())
+        { NotCheckedReason = reason, CsvPath = csvPath };
+
+    private bool Passes(ContentSample s) => s.Sampled > 0 && (double)s.Matched / s.Sampled >= _verification.ContentMatchThreshold;
+
+    /// <summary>
+    /// R4 on the staged PDF. Any failure other than cancellation (the PDF cannot be opened or read, a candidate CSV
+    /// throws while loading) counts as Unavailable: the content check is advisory evidence, never a reason to fail.
+    /// </summary>
+    private ContentMatchResult MatchContent(ShadowManifest m, string pdf,
+        IReadOnlyList<(string RelativePath, string AbsolutePath)> candidates, CancellationToken ct)
+    {
+        var unavailable = new ContentMatchResult(ContentVerdict.Unavailable, null, Array.Empty<ContentSample>());
+        if (candidates.Count == 0) return unavailable;
+        try
+        {
+            using var pages = _inspectors.Open(pdf);
+            return CsvContentMatcher.Match(pages, candidates, _verification, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            _logger.LogWarning(e, "Shadow job {JobId}: content check unavailable", m.JobId);
+            return unavailable;
+        }
     }
 
     private static string? OrderNumberFrom(string csvPath)

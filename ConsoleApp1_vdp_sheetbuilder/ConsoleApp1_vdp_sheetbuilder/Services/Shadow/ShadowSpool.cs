@@ -45,7 +45,8 @@ public sealed record ShadowResult(
     string? CsvPath, DateTimeOffset CreatedAt, DateTimeOffset FinishedAt, int Attempts, string? ReportJson)
 {
     public static ShadowResult Completed(ShadowManifest m, VerificationReport report, DateTimeOffset now) =>
-        new(m.JobId, m.FileName, "Completed", report.Outcome.ToString(), report.Headline, report.NotCheckedReason, null,
+        new(m.JobId, m.FileName, "Completed", report.Outcome.ToString(), report.Headline,
+            report.NotCheckedReason ?? report.BlockReason, null,
             report.CsvPath, m.CreatedAt, now, m.Attempts, JobVerificationStore.WriteReport(report));
 
     public static ShadowResult Skipped(ShadowManifest m, string reason, string message, DateTimeOffset now) =>

@@ -4,7 +4,11 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
 public enum ContentVerdict { Confirmed, Mismatch, Ambiguous, Combined, Unavailable }
 
-public sealed record ContentSample(string CsvPath, int Sampled, int Matched, IReadOnlyList<int> PagesMatched, int CsvRows);
+public sealed record ContentSample(string CsvPath, int Sampled, int Matched, IReadOnlyList<int> PagesMatched, int CsvRows)
+{
+    /// <summary>The PDF pages the values were sampled from (1, 2 and the last page, deduplicated).</summary>
+    public IReadOnlyList<int> PagesSampled { get; init; } = [];
+}
 
 public sealed record ContentMatchResult(ContentVerdict Verdict, string? CsvPath, IReadOnlyList<ContentSample> Samples);
 
@@ -42,6 +46,7 @@ public static class CsvContentMatcher
         if (loaded.Count == 0) return new ContentMatchResult(ContentVerdict.Unavailable, null, none);
 
         var threshold = options.ContentMatchThreshold;
+        var sampledPages = values.Select(v => v.Page).Distinct().Order().ToList();
         var samples = new List<ContentSample>();
         var pagesOf = new List<HashSet<int>>();
         foreach (var c in loaded)
@@ -57,14 +62,13 @@ public static class CsvContentMatcher
             }
             var pages = perPage.Where(p => (double)p.Value.Hit / p.Value.Total >= threshold).Select(p => p.Key).Order().ToList();
             pagesOf.Add(pages.ToHashSet());
-            samples.Add(new ContentSample(c.Path, values.Count, matched, pages, c.Rows));
+            samples.Add(new ContentSample(c.Path, values.Count, matched, pages, c.Rows) { PagesSampled = sampledPages });
         }
 
         var passing = samples.Where(s => (double)s.Matched / s.Sampled >= threshold).ToList();
         if (passing.Count == 1) return new ContentMatchResult(ContentVerdict.Confirmed, passing[0].CsvPath, samples);
         if (passing.Count > 1) return new ContentMatchResult(ContentVerdict.Ambiguous, null, samples);
 
-        var sampledPages = values.Select(v => v.Page).Distinct().ToList();
         var everyPageMatches = sampledPages.All(p => pagesOf.Any(set => set.Contains(p)));
         // At least two different candidates must each hold some sampled page.
         var distinct = pagesOf.Count(set => set.Count > 0);

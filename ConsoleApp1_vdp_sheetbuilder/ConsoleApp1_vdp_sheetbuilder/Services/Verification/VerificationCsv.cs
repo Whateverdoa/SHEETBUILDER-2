@@ -28,6 +28,14 @@ public static class NotCheckedReasons
     public const string DfNaarCsv = "csv-layout-df-naar-csv";
     public const string NothingVerifiable = "no-lane-verifiable";
     public const string Shadow = "shadow-advisory";
+    public const string CsvUnconfirmed = "csv-unconfirmed";
+    public const string CombinedPdf = "combined-pdf";
+}
+
+/// <summary>Stable codes for why a job was Blocked without a full check.</summary>
+public static class BlockReasons
+{
+    public const string CsvContentMismatch = "csv-content-mismatch";
 }
 
 /// <summary>

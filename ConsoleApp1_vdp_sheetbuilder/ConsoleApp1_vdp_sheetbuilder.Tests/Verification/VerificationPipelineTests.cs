@@ -212,7 +212,8 @@ public sealed class VerificationPipelineTests : IDisposable
     private const string ShadowToken = "shadow-test-token";
 
     // Shadow with a paused background worker (the test drives ShadowProcessor) and requests from loopback.
-    private SheetBuilderWebApplicationFactory ShadowApp(bool loopback = true, IDictionary<string, string?>? extra = null)
+    private SheetBuilderWebApplicationFactory ShadowApp(bool loopback = true, IDictionary<string, string?>? extra = null,
+        Action<IServiceCollection>? services = null)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -223,8 +224,11 @@ public sealed class VerificationPipelineTests : IDisposable
             ["Shadow:RetryDelaySeconds"] = "0",
         };
         foreach (var (k, v) in extra ?? new Dictionary<string, string?>()) settings[k] = v;
-        return new SheetBuilderWebApplicationFactory(settings,
-            loopback ? s => s.AddSingleton<Microsoft.AspNetCore.Hosting.IStartupFilter, LoopbackFilter>() : null);
+        return new SheetBuilderWebApplicationFactory(settings, s =>
+        {
+            if (loopback) s.AddSingleton<Microsoft.AspNetCore.Hosting.IStartupFilter, LoopbackFilter>();
+            services?.Invoke(s);
+        });
     }
 
     private sealed class LoopbackFilter : Microsoft.AspNetCore.Hosting.IStartupFilter
@@ -246,7 +250,9 @@ public sealed class VerificationPipelineTests : IDisposable
         public string Status { get; set; } = "";
         public string? Outcome { get; set; }
         public bool WouldBlock { get; set; }
+        public string? Headline { get; set; }
         public string? ReasonCode { get; set; }
+        public string? Message { get; set; }
         public int Attempts { get; set; }
         public VerificationReport? Report { get; set; }
     }
@@ -386,6 +392,263 @@ public sealed class VerificationPipelineTests : IDisposable
     }
 
 
+
+    // ---------- Shadow CSV choice (R4 content check, safety rule, D1) ----------
+
+    private const string Job = "A12345";
+    private const string JobCsvFolder = "Klant/Formaat/A12345/csv";
+
+    /// <summary>Values no CSV holds.</summary>
+    private static string Other(int row, int lane) => $"X{lane}99{row:D4}";
+
+    private string OtherPdf(string name)
+    {
+        var path = Path.Combine(_work, name);
+        WriteVdpPdf(path, Other);
+        return path;
+    }
+
+    /// <summary>A CSV in the A12345 job folder holding only the given rows (1-based) of <see cref="V"/>.</summary>
+    private string WriteJobCsv(string name, params int[] rows)
+    {
+        var sb = new StringBuilder("Kolom_1,pdf_1,omschrijving_1,Kolom_2,pdf_2,omschrijving_2\n");
+        foreach (var r in rows.Length == 0 ? Enumerable.Range(1, Pages) : rows)
+            sb.Append($"{V(r, 1)},leeg.pdf,rol 1,{V(r, 2)},leeg.pdf,rol 2\n");
+        var dir = Path.Combine(_cermRoot, JobCsvFolder);
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, name);
+        File.WriteAllText(path, sb.ToString());
+        return path;
+    }
+
+    /// <summary>The first Open (Shadow's content check) fails; later ones (the full check) read the PDF.</summary>
+    private sealed class FirstOpenFailsFactory : IPageInspectorFactory
+    {
+        private readonly PdfPageInspectorFactory _real = new();
+        private int _opens;
+        public IPageInspector Open(string pdfPath) =>
+            Interlocked.Increment(ref _opens) == 1 ? throw new InvalidOperationException("renderer busy") : _real.Open(pdfPath);
+    }
+
+    private async Task<(ShadowEntryDto Entry, HttpClient Client, string JobId)> RunShadowAsync(
+        SheetBuilderWebApplicationFactory app, string pdf, string fileName, string? csvPath = null)
+    {
+        var client = app.CreateClient();
+        var start = await StartAsync(client, Form(pdf, fileName, csvPath));
+        Assert.Equal("Completed", (await WaitForEndAsync(client, start.JobId!)).Stage);
+        Assert.True(await ProcessShadowOnce(app));
+        return ((await ShadowEntry(client, start.JobId!))!, client, start.JobId!);
+    }
+
+    [Fact]
+    public async Task Shadow_NamePickConfirmedByContent_VerifiesWithChosenByNameContent()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        await using var app = ShadowApp();
+
+        var (entry, client, _) = await RunShadowAsync(app, MatchingPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Passed"), (entry.Status, entry.Outcome));
+        var choice = entry.Report!.CsvChoice!;
+        Assert.Equal("name+content", choice.ChosenBy);
+        Assert.Null(choice.NamePointedTo);
+        Assert.Equal($"{JobCsvFolder}/{Job}_vdp1.csv", Assert.Single(choice.Candidates).Path);
+        var sample = Assert.Single(choice.Samples);
+        Assert.Equal(sample.Sampled, sample.Matched);
+        Assert.Equal(Pages, entry.Report.RowsChecked);
+    }
+
+    [Fact]
+    public async Task Shadow_NamePickContentMismatch_BlocksWithOperatorMessage_AndDownloadStays()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        await using var app = ShadowApp();
+
+        var (entry, client, jobId) = await RunShadowAsync(app, OtherPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Blocked"), (entry.Status, entry.Outcome));
+        Assert.True(entry.WouldBlock);
+        Assert.Equal("csv-content-mismatch", entry.ReasonCode);
+        Assert.Equal("This PDF does not match the CSV it was most likely made from.", entry.Headline);
+        var report = entry.Report!;
+        Assert.Equal("csv-content-mismatch", report.BlockReason);
+        Assert.Null(report.NotCheckedReason);
+        Assert.Equal($"{JobCsvFolder}/{Job}_vdp1.csv", report.CsvPath);
+        Assert.Equal(0, report.RowsChecked);                    // full check not run
+        Assert.Empty(report.Lanes);
+        var choice = report.CsvChoice!;
+        Assert.Equal("name", choice.ChosenBy);
+        Assert.Contains("This PDF does not match the CSV it was most likely made from.", choice.OperatorMessage);
+        Assert.Contains($"Picked: {JobCsvFolder}/{Job}_vdp1.csv (name; VDP 1, ", choice.OperatorMessage);
+        Assert.Contains("0 of 6 sampled values from pages 1, 2 and 4 found in this CSV.", choice.OperatorMessage);
+        Assert.Contains("Choose the right CSV to check again", choice.OperatorMessage);
+
+        using var dl = await client.GetAsync($"/api/pdf/jobs/{jobId}/download");
+        Assert.Equal(HttpStatusCode.OK, dl.StatusCode);
+        Assert.Equal("NotChecked", (await Stored(app, jobId))!.Outcome);
+    }
+
+    [Fact]
+    public async Task Shadow_NoNamePick_NoContentMatch_IsSkippedNotFound()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        WriteJobCsv($"{Job}_vdp2.csv");
+        await using var app = ShadowApp();
+
+        var (entry, client, _) = await RunShadowAsync(app, OtherPdf($"{Job}.pdf"), $"{Job}.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Skipped", "csv-not-found"), (entry.Status, entry.ReasonCode));
+        Assert.StartsWith("None of the 2 candidate CSVs matches this PDF.", entry.Message);
+    }
+
+    [Fact]
+    public async Task Shadow_SeveralCandidatesMatch_IsSkippedAmbiguous()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        WriteJobCsv($"{Job}_vdp2.csv");
+        await using var app = ShadowApp();
+
+        var (entry, client, _) = await RunShadowAsync(app, MatchingPdf($"{Job}.pdf"), $"{Job}.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Skipped", "csv-ambiguous"), (entry.Status, entry.ReasonCode));
+        Assert.Contains($"{JobCsvFolder}/{Job}_vdp1.csv", entry.Message);
+        Assert.Contains($"{JobCsvFolder}/{Job}_vdp2.csv", entry.Message);
+    }
+
+    [Fact]
+    public async Task Shadow_NoNamePick_OneCandidateMatches_IsChosenByContent()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        WriteJobCsv($"{Job}_vdp2.csv", 1);                   // shares only row 1: below the threshold
+        await using var app = ShadowApp();
+
+        var (entry, client, _) = await RunShadowAsync(app, MatchingPdf($"{Job}.pdf"), $"{Job}.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Passed"), (entry.Status, entry.Outcome));
+        Assert.Equal("content", entry.Report!.CsvChoice!.ChosenBy);
+        Assert.Null(entry.Report.CsvChoice.NamePointedTo);
+        Assert.Equal($"{JobCsvFolder}/{Job}_vdp1.csv", entry.Report.CsvPath);
+        Assert.Equal(2, entry.Report.CsvChoice.Candidates.Count);
+    }
+
+    [Fact]
+    public async Task Shadow_ContentUnavailable_BlockedDowngradedToCsvUnconfirmed()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        await using var app = ShadowApp(services: s => s.AddSingleton<IPageInspectorFactory, FirstOpenFailsFactory>());
+
+        var (entry, client, jobId) = await RunShadowAsync(app, MislinkedPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "NotChecked"), (entry.Status, entry.Outcome));
+        Assert.False(entry.WouldBlock);
+        Assert.Equal("csv-unconfirmed", entry.ReasonCode);
+        var report = entry.Report!;
+        Assert.Equal("name", report.CsvChoice!.ChosenBy);
+        Assert.Empty(report.CsvChoice.Samples);
+        Assert.NotEmpty(report.Notes);                          // the would-be Blocked headline is kept
+        Assert.True(report.RowsChecked > 0);                    // the full check did run
+        using var dl = await client.GetAsync($"/api/pdf/jobs/{jobId}/download");
+        Assert.Equal(HttpStatusCode.OK, dl.StatusCode);
+    }
+
+    [Fact]
+    public async Task Shadow_ContentUnavailable_NoNamePick_IsSkippedAmbiguous()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        WriteJobCsv($"{Job}_vdp2.csv");
+        await using var app = ShadowApp(services: s => s.AddSingleton<IPageInspectorFactory, FirstOpenFailsFactory>());
+
+        var (entry, client, _) = await RunShadowAsync(app, MatchingPdf($"{Job}.pdf"), $"{Job}.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Skipped", "csv-ambiguous"), (entry.Status, entry.ReasonCode));
+    }
+
+    [Fact]
+    public async Task Shadow_CombinedPdf_IsNotCheckedCombined()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv", 1, 2);
+        WriteJobCsv($"{Job}_vdp2.csv", 3, 4);
+        await using var app = ShadowApp();
+
+        var (entry, client, _) = await RunShadowAsync(app, MatchingPdf($"{Job}.pdf"), $"{Job}.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "NotChecked", "combined-pdf"), (entry.Status, entry.Outcome, entry.ReasonCode));
+        Assert.Equal($"Not checked: this PDF holds several runs ({JobCsvFolder}/{Job}_vdp1.csv, {JobCsvFolder}/{Job}_vdp2.csv)",
+            entry.Headline);
+        Assert.Equal(2, entry.Report!.CsvChoice!.Samples.Count);
+    }
+
+    [Fact]
+    public async Task Shadow_OperatorCsv_SkipsContentPick()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        await using var app = ShadowApp();
+
+        // A PDF no CSV holds: with R4 this would be a D1 block; the operator's choice gets the normal full check.
+        var (entry, client, _) = await RunShadowAsync(app, OtherPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf",
+            $"{JobCsvFolder}/{Job}_vdp1.csv");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Blocked"), (entry.Status, entry.Outcome));
+        Assert.Null(entry.ReasonCode);
+        var report = entry.Report!;
+        Assert.Null(report.BlockReason);
+        Assert.True(report.RowsChecked > 0);
+        Assert.Equal("operator", report.CsvChoice!.ChosenBy);
+        Assert.Empty(report.CsvChoice.Samples);
+        Assert.Null(report.CsvChoice.OperatorMessage);
+        Assert.Equal($"{JobCsvFolder}/{Job}_vdp1.csv", Assert.Single(report.CsvChoice.Candidates).Path);
+    }
+
+    [Fact]
+    public async Task Shadow_ContentPickOff_NamePickVerifiedAsBefore()
+    {
+        WriteJobCsv($"{Job}_vdp1.csv");
+        await using var app = ShadowApp(extra: new Dictionary<string, string?> { ["Verification:ContentPickEnabled"] = "false" });
+
+        var (entry, client, _) = await RunShadowAsync(app, OtherPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Blocked"), (entry.Status, entry.Outcome));
+        Assert.Null(entry.ReasonCode);
+        Assert.Equal("name", entry.Report!.CsvChoice!.ChosenBy);
+        Assert.Empty(entry.Report.CsvChoice.Samples);
+    }
+
+    [Fact]
+    public async Task Shadow_DfNaarCsvPick_ContentMismatch_StaysOnLegacyPath_NotBlocked()
+    {
+        var dir = Path.Combine(_cermRoot, JobCsvFolder);
+        Directory.CreateDirectory(dir);
+        File.WriteAllText(Path.Combine(dir, $"{Job}_vdp1.csv"),
+            "pdf_1,omschrijving_1,Artnr_1,sluitbarcode_1,etiketnummer_1\n" +
+            "sluitetiket_rol_1.pdf,Testartikel | Rol 1 | 1 etiketten,,96385074,\n" +
+            "artwork.pdf,,ART,96385074,001001\n" +
+            "sluitetiket_rol_1.pdf,Testartikel | Rol 1 | 1 etiketten,,96385074,\n");
+        await using var app = ShadowApp(extra: new Dictionary<string, string?> { ["Shadow:DfNaarCsvEnabled"] = "true" });
+
+        var (entry, client, jobId) = await RunShadowAsync(app, MatchingPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf");
+        using var _c = client;
+
+        Assert.Equal("Completed", entry.Status);
+        Assert.NotEqual("csv-content-mismatch", entry.ReasonCode);
+        var report = entry.Report!;
+        Assert.Null(report.BlockReason);
+        Assert.Null(report.CsvChoice!.OperatorMessage);
+        Assert.Equal("name", report.CsvChoice.ChosenBy);
+        Assert.Single(report.CsvChoice.Samples);
+        Assert.Contains(report.Notes, n => n.StartsWith("Content check did not match the picked CSV (0 of 6 sampled values)."));
+        using var dl = await client.GetAsync($"/api/pdf/jobs/{jobId}/download");
+        Assert.Equal(HttpStatusCode.OK, dl.StatusCode);
+    }
 
     private static MultipartFormDataContent Form(string pdfPath, string fileName, string? csvPath, string? mode = null)
     {

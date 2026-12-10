@@ -134,4 +134,22 @@ public record VerificationReport(
 
     /// <summary>Rolls without roll text, or whose roll text has no number range: warnings only.</summary>
     public IReadOnlyList<string> RollWarnings { get; init; } = Array.Empty<string>();
+
+    /// <summary>How the CSV was chosen (Shadow), with the candidates and the content samples; null when not recorded.</summary>
+    public CsvChoice? CsvChoice { get; init; }
+
+    /// <summary>Why the job was Blocked without a full check, as a code from <see cref="BlockReasons"/> (null otherwise).</summary>
+    public string? BlockReason { get; init; }
 }
+
+/// <summary>
+/// How Shadow chose the CSV. ChosenBy: operator, folder, name, content or name+content. Candidates are the CSVs the
+/// lookup considered (best first), Samples the R4 content samples. NamePointedTo is the name pick when content chose
+/// another CSV. OperatorMessage is the D1 message when the picked CSV did not match the PDF.
+/// </summary>
+public sealed record CsvChoice(
+    string ChosenBy,
+    IReadOnlyList<CsvCandidate> Candidates,
+    IReadOnlyList<ContentSample> Samples,
+    string? NamePointedTo,
+    string? OperatorMessage);
