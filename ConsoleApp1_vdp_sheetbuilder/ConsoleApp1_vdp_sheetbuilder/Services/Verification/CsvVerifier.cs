@@ -196,7 +196,7 @@ public static class CsvVerifier
     public const int RowsToDetermineType = 3;
 
     // A decoded payload equals the CSV value as written, or with GS1 AI brackets and FNC1 separators removed.
-    private static bool SameValue(string decoded, string expected)
+    internal static bool SameValue(string decoded, string expected)
     {
         var d = Clean(decoded);
         if (d == expected) return true;

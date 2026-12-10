@@ -145,9 +145,68 @@ public class CsvContentMatcherTests : IDisposable
     public void Match_OnlyFirstMaxCandidatesAreChecked()
     {
         var cs = Enumerable.Range(0, 7).Select(i => Csv($"c{i}.csv", Header, $"Z{i},x.pdf,Z{i},x.pdf")).ToArray();
-        using var pages = new FakePages(3, p => Page(p, ("A1", 50), ("A2", 150)));
+        using var pages = new FakePages(3, p => Page(p, ($"A{p}1", 50), ($"A{p}2", 150)));
 
         Assert.Equal(5, Run(pages, _options, cs).Samples.Count);
+    }
+
+    [Fact]
+    public void Match_FixedBarcodeOnEveryLabel_InNoCsv_IsLeftOut_IsConfirmed()
+    {
+        // Every label carries a fixed artwork barcode (FIX) besides its own: half the sampled values are in no CSV.
+        var a = Csv("a.csv", Header, "A11,x.pdf,A12,x.pdf", "A21,x.pdf,A22,x.pdf", "A31,x.pdf,A32,x.pdf");
+        using var pages = new FakePages(3, p => Page(p, ($"A{p}1", 50), ("FIX", 40), ($"A{p}2", 150), ("FIX", 140)));
+
+        var r = Run(pages, _options, a);
+
+        Assert.Equal(ContentVerdict.Confirmed, r.Verdict);
+        Assert.Equal((6, 6), (r.Samples[0].Sampled, r.Samples[0].Matched));
+    }
+
+    [Fact]
+    public void Match_RepeatedValueThatIsInTheCsv_StillCounts()
+    {
+        // A value on every page that the CSV does hold is evidence, not a fixed barcode.
+        var a = Csv("a.csv", Header, "A1,x.pdf,A2,x.pdf");
+        var b = Csv("b.csv", Header, "B1,x.pdf,B2,x.pdf");
+        using var pages = new FakePages(3, p => Page(p, ("B1", 50), ("B2", 150)));
+
+        var r = Run(pages, _options, a, b);
+
+        Assert.Equal(ContentVerdict.Confirmed, r.Verdict);
+        Assert.Equal("b.csv", r.CsvPath);
+        Assert.Equal(0, r.Samples[0].Matched);
+    }
+
+    [Fact]
+    public void Match_Gs1Barcode_MatchesTheBracketedCsvValue()
+    {
+        var a = Csv("a.csv", Header,
+            "(01)08712345000011(10)L1,x.pdf,(01)08712345000012(10)L1,x.pdf",
+            "(01)08712345000021(10)L2,x.pdf,(01)08712345000022(10)L2,x.pdf",
+            "(01)08712345000031(10)L3,x.pdf,(01)08712345000032(10)L3,x.pdf");
+        using var pages = new FakePages(3, p => Page(p,
+            ($"]C101087123450000{p}1\u001d10L{p}", 50),
+            ($"01087123450000{p}2\u001d10L{p}", 150)));
+
+        var r = Run(pages, _options, a);
+
+        Assert.Equal(ContentVerdict.Confirmed, r.Verdict);
+        Assert.Equal(r.Samples[0].Sampled, r.Samples[0].Matched);
+    }
+
+    [Fact]
+    public void Match_TextOnlyEvidence_NoMatch_IsUnavailableNotMismatch()
+    {
+        // No barcodes: numbers in no CSV are not enough evidence for a D1 block.
+        var a = Csv("a.csv", Header, "100001,x.pdf,200001,x.pdf");
+        using var pages = new FakePages(3, p => new PageReading(p, 200f, Array.Empty<DecodedBarcode>(),
+            new[] { new TextRun($"90000{p}", 50), new TextRun($"80000{p}", 150) }));
+
+        var r = Run(pages, _options, a);
+
+        Assert.Equal(ContentVerdict.Unavailable, r.Verdict);
+        Assert.Equal(0, Assert.Single(r.Samples).Matched);
     }
 
     [RealJobFact(RealJobMatrixTests.Variable)]

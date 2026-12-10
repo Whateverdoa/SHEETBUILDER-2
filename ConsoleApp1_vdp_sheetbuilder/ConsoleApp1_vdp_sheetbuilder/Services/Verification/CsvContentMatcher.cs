@@ -18,6 +18,10 @@ public sealed record ContentMatchResult(ContentVerdict Verdict, string? CsvPath,
 /// candidate only when it is in the value set of the lane its horizontal position maps to. Otherwise (a grid
 /// layout such as an A5 sticker sheet, or a page with fewer or more columns) a value counts when it is in any
 /// lane of the candidate.
+/// Values compare as the full check compares them (<see cref="CsvVerifier.SameValue"/>, GS1 included). A value
+/// that repeats in the sample and is in no candidate (fixed artwork, as <c>FindStaticBarcodes</c> finds it) is
+/// left out. Barcodes are the evidence; when fewer than three remain, numeric text runs are used instead, and a
+/// text-only sample never yields Mismatch (Unavailable instead): a D1 block needs barcode evidence.
 /// </summary>
 public static class CsvContentMatcher
 {
@@ -31,18 +35,25 @@ public static class CsvContentMatcher
     private static readonly Regex LaneColumn = new(@"_(?<k>\d+)$", RegexOptions.CultureInvariant);
 
     private sealed record Value(int Page, string Text, float CentreX, float PageWidth);
-    private sealed record Candidate(string Path, int LaneCount, int Rows, HashSet<string>[] Lanes);
+    private sealed record Candidate(string Path, int LaneCount, int Rows, HashSet<string>[] Lanes, List<string>[] Gs1Lanes)
+    {
+        /// <summary>The value is in lane <paramref name="lane"/> (1-based) as the full check compares values.</summary>
+        public bool InLane(int lane, string value) =>
+            Lanes[lane - 1].Contains(value) || Gs1Lanes[lane - 1].Any(e => CsvVerifier.SameValue(value, e));
+
+        public bool InAnyLane(string value) => Enumerable.Range(1, LaneCount).Any(k => InLane(k, value));
+    }
 
     public static ContentMatchResult Match(IPageInspector pdf,
         IReadOnlyList<(string RelativePath, string AbsolutePath)> candidates, VerificationOptions options,
         CancellationToken ct)
     {
         var none = (IReadOnlyList<ContentSample>)Array.Empty<ContentSample>();
-        List<Value> values;
-        try { values = Sample(pdf, ct); }
+        List<Value> barcodes, text;
+        try { (barcodes, text) = Sample(pdf, ct); }
         catch (OperationCanceledException) { throw; }
         catch (Exception) { return new ContentMatchResult(ContentVerdict.Unavailable, null, none); }
-        if (values.Count < MinSampled) return new ContentMatchResult(ContentVerdict.Unavailable, null, none);
+        if (barcodes.Count < MinSampled && text.Count < MinSampled) return new ContentMatchResult(ContentVerdict.Unavailable, null, none);
 
         var loaded = new List<Candidate>();
         foreach (var (relative, absolute) in candidates.Take(Math.Max(1, options.ContentCheckMaxCandidates)))
@@ -52,6 +63,11 @@ public static class CsvContentMatcher
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
         }
         if (loaded.Count == 0) return new ContentMatchResult(ContentVerdict.Unavailable, null, none);
+
+        var values = WithoutFixed(barcodes, loaded);
+        var textOnly = values.Count < MinSampled;
+        if (textOnly) values = WithoutFixed(text, loaded);
+        if (values.Count < MinSampled) return new ContentMatchResult(ContentVerdict.Unavailable, null, none);
 
         var threshold = options.ContentMatchThreshold;
         var sampledPages = values.Select(v => v.Page).Distinct().Order().ToList();
@@ -65,9 +81,7 @@ public static class CsvContentMatcher
                 .ToDictionary(g => g.Key, g => ColumnCount(g, c.LaneCount) == c.LaneCount);
             foreach (var v in values)
             {
-                var hit = laneRuleOn[v.Page]
-                    ? c.Lanes[LaneOf(v, c.LaneCount) - 1].Contains(v.Text)
-                    : c.Lanes.Any(lane => lane.Contains(v.Text));
+                var hit = laneRuleOn[v.Page] ? c.InLane(LaneOf(v, c.LaneCount), v.Text) : c.InAnyLane(v.Text);
                 if (!hit) continue;
                 matched++;
                 var p = perPage[v.Page];
@@ -87,7 +101,21 @@ public static class CsvContentMatcher
         var distinct = pagesOf.Count(set => set.Count > 0);
         if (everyPageMatches && distinct >= 2)
             return new ContentMatchResult(ContentVerdict.Combined, null, samples);
-        return new ContentMatchResult(ContentVerdict.Mismatch, null, samples);
+        // Text runs alone are too weak to call the pick wrong: no D1 without barcode evidence.
+        return new ContentMatchResult(textOnly ? ContentVerdict.Unavailable : ContentVerdict.Mismatch, null, samples);
+    }
+
+    /// <summary>
+    /// Leaves out fixed values: a value that occurs more than once in the sample (on several pages or labels) and
+    /// is in no lane of any candidate, like the fixed barcodes the full check sets aside.
+    /// </summary>
+    private static List<Value> WithoutFixed(List<Value> values, IReadOnlyList<Candidate> candidates)
+    {
+        var fixedValues = values.GroupBy(v => v.Text, StringComparer.Ordinal)
+            .Where(g => g.Count() >= 2 && !candidates.Any(c => c.InAnyLane(g.Key)))
+            .Select(g => g.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        return fixedValues.Count == 0 ? values : values.Where(v => !fixedValues.Contains(v.Text)).ToList();
     }
 
     /// <summary>Counts the x-columns the values of one page stand in (see <see cref="ColumnTolerance"/>).</summary>
@@ -109,7 +137,7 @@ public static class CsvContentMatcher
         return Math.Clamp(lane, 0, laneCount - 1) + 1;
     }
 
-    private static List<Value> Sample(IPageInspector pdf, CancellationToken ct)
+    private static (List<Value> Barcodes, List<Value> Text) Sample(IPageInspector pdf, CancellationToken ct)
     {
         var count = pdf.PageCount;
         var pages = new[] { 1, 2, count }.Where(p => p >= 1 && p <= count).Distinct().ToList();
@@ -126,7 +154,7 @@ public static class CsvContentMatcher
                 .Where(x => x.t.Length >= 4 && x.t.Any(char.IsDigit))
                 .Select(x => new Value(page, x.t, reading.Text[x.i].CentreX, reading.PageWidth)));
         }
-        return barcodes.Count >= MinSampled ? barcodes : text;
+        return (barcodes, text);
     }
 
     private static Candidate Load(string relative, string absolute)
@@ -143,14 +171,19 @@ public static class CsvContentMatcher
         }
         if (laneCount == 0) throw new InvalidDataException("no lane columns");
         var lanes = Enumerable.Range(0, laneCount).Select(_ => new HashSet<string>(StringComparer.Ordinal)).ToArray();
+        var gs1Lanes = Enumerable.Range(0, laneCount).Select(_ => new List<string>()).ToArray();
         var rows = 0;
         foreach (var record in records.Skip(1))
         {
             if (record.All(string.IsNullOrWhiteSpace)) continue;
             rows++;
             for (var i = 0; i < record.Length && i < header.Length; i++)
-                if (laneOf[i] > 0 && !string.IsNullOrWhiteSpace(record[i])) lanes[laneOf[i] - 1].Add(record[i].Trim());
+                if (laneOf[i] > 0 && !string.IsNullOrWhiteSpace(record[i]))
+                {
+                    var value = record[i].Trim();
+                    if (lanes[laneOf[i] - 1].Add(value) && value.StartsWith('(')) gs1Lanes[laneOf[i] - 1].Add(value);
+                }
         }
-        return new Candidate(relative, laneCount, rows, lanes);
+        return new Candidate(relative, laneCount, rows, lanes, gs1Lanes);
     }
 }
