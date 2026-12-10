@@ -188,6 +188,7 @@ public class ReportService : IReportService
                 AddTableRow(shadowTable, "Scheduled", summary.ShadowScheduled.ToString("N0"), regularFont);
                 AddTableRow(shadowTable, "Completed", summary.ShadowCompleted.ToString("N0"), regularFont);
                 AddTableRow(shadowTable, "Would block", summary.ShadowWouldBlock.ToString("N0"), regularFont);
+                AddTableRow(shadowTable, "CSV does not match PDF", summary.ShadowCsvMismatch.ToString("N0"), regularFont);
                 AddTableRow(shadowTable, "Failed", summary.ShadowFailed.ToString("N0"), regularFont);
                 foreach (var (reason, count) in summary.ShadowSkippedByReason.OrderByDescending(p => p.Value))
                     AddTableRow(shadowTable, "Skipped: " + reason, count.ToString("N0"), regularFont);
@@ -316,7 +317,10 @@ public class ReportService : IReportService
             var inRange = all.Where(e => e.CreatedAt >= start && e.CreatedAt < end).ToList();
             summary.ShadowScheduled = inRange.Count;
             summary.ShadowCompleted = inRange.Count(e => e.Status == "Completed");
-            summary.ShadowWouldBlock = inRange.Count(e => e.WouldBlock);
+            bool IsCsvMismatch(Shadow.ShadowEntry e) =>
+                e.Status == "Completed" && e.ReasonCode == Verification.BlockReasons.CsvContentMismatch;
+            summary.ShadowCsvMismatch = inRange.Count(IsCsvMismatch);
+            summary.ShadowWouldBlock = inRange.Count(e => e.WouldBlock && !IsCsvMismatch(e));
             summary.ShadowFailed = inRange.Count(e => e.Status == "Failed");
             summary.ShadowSkippedByReason = inRange.Where(e => e.Status == "Skipped")
                 .GroupBy(e => e.ReasonCode ?? "unknown").ToDictionary(g => g.Key, g => g.Count());
@@ -357,6 +361,8 @@ public class ReportService : IReportService
         Verification.DfNaarCsvVerifier.IncompleteReason => "df_naar_csv without enough verifiable evidence",
         Verification.NotCheckedReasons.NothingVerifiable => "nothing verifiable",
         Verification.NotCheckedReasons.Shadow => "Shadow (checked in the background)",
+        Verification.NotCheckedReasons.CsvUnconfirmed => "CSV not confirmed by its content",
+        Verification.NotCheckedReasons.CombinedPdf => "PDF holds several runs",
         _ => "other / before Stage 1"
     };
 

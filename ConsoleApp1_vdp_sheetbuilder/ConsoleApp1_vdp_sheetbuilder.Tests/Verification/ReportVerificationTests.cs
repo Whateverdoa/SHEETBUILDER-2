@@ -208,6 +208,52 @@ public class ReportVerificationTests : IDisposable
         Assert.Equal(1, s.ShadowSkippedByReason["csv-not-found"]);
     }
 
+    [Fact]
+    public async Task DailyReport_CountsCsvMismatchUnderOwnHeading()
+    {
+        await Seed();
+        var spoolDir = _dbFile + "-shadow-mismatch";
+        var clock = new ShadowClock(Day.AddHours(10));
+        var spool = new ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowSpool(spoolDir, new ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowOptions(), clock);
+        string Src() { var f = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".pdf"); File.WriteAllText(f, "x"); return f; }
+        void Finish(string id, VerificationReport r)
+        {
+            spool.Stage(id, Src(), id + ".pdf", null, VerificationPolicy.Shadow);
+            var c = spool.TryClaimNext()!;
+            spool.Publish(c, ConsoleApp1_vdp_sheetbuilder.Services.Shadow.ShadowResult.Completed(c.Manifest, r, clock.GetUtcNow()));
+        }
+        var blocked = new VerificationReport(VerificationOutcome.Blocked, "Blocked: x", VerificationMode.Rolls, 1, 1, 1,
+            Array.Empty<LaneFinding>(), Array.Empty<RowProblem>());
+        Finish("m1", blocked with { BlockReason = BlockReasons.CsvContentMismatch });
+        Finish("m2", blocked with { BlockReason = BlockReasons.CsvContentMismatch });
+        Finish("w1", blocked);
+
+        var service = new ReportService(_sp.GetRequiredService<IServiceScopeFactory>(), null!, NullLogger<ReportService>.Instance, spool);
+        var s = await service.GenerateReportDataAsync(Day, Day.AddDays(1));
+
+        Assert.Equal(2, s.ShadowCsvMismatch);
+        Assert.Equal(1, s.ShadowWouldBlock);
+
+        var bytes = await service.GeneratePdfReportAsync(Day, Day.AddDays(1));
+        using var doc = new PdfDocument(new PdfReader(new MemoryStream(bytes)));
+        var text = string.Join("\n", Enumerable.Range(1, doc.GetNumberOfPages())
+            .Select(p => iText.Kernel.Pdf.Canvas.Parser.PdfTextExtractor.GetTextFromPage(doc.GetPage(p))));
+        Assert.Contains("CSV does not match PDF", text);
+    }
+
+    [Fact]
+    public async Task PdfReport_LabelsNewNotCheckedReasons()
+    {
+        await SeedWithReasons(("NotChecked", false, Day.AddHours(1), NotCheckedReasons.CsvUnconfirmed),
+                              ("NotChecked", false, Day.AddHours(2), NotCheckedReasons.CombinedPdf));
+        var bytes = await Service().GeneratePdfReportAsync(Day, Day.AddDays(1));
+        using var doc = new PdfDocument(new PdfReader(new MemoryStream(bytes)));
+        var text = string.Join("\n", Enumerable.Range(1, doc.GetNumberOfPages())
+            .Select(p => iText.Kernel.Pdf.Canvas.Parser.PdfTextExtractor.GetTextFromPage(doc.GetPage(p))));
+        Assert.Contains("CSV not confirmed by its content", text);
+        Assert.Contains("PDF holds several runs", text);
+    }
+
     private sealed class ShadowClock : TimeProvider
     {
         private readonly DateTimeOffset _now;

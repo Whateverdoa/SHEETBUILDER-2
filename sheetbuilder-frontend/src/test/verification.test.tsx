@@ -167,6 +167,62 @@ describe('VerificationPanel', () => {
     expect(screen.getByText('CSV used: Klant/F/J1/csv/J1_vdp1.csv')).toBeInTheDocument()
   })
 
+  it('shows chosen-by and the mismatch message with candidates', () => {
+    const operatorMessage = [
+      'This PDF does not match the CSV it was most likely made from.',
+      'Either the PDF was made from another CSV, or the PDF is wrong. Choose the right CSV to check again, or have prepress look at the PDF.',
+      'Name pointed to J1_vdp1.csv.',
+    ].join('\n')
+    render(
+      <VerificationPanel
+        verification={{
+          ...blockedReport,
+          csvPath: 'Klant/F/J1/csv/J1_vdp1.csv',
+          blockReason: 'csv-content-mismatch',
+          csvChoice: {
+            chosenBy: 'name',
+            candidates: [
+              { path: 'Klant/F/J1/csv/J1_vdp1.csv', score: 5, run: 1 },
+              { path: 'Klant/F/J1/csv/J1_vdp2.csv', score: 3, run: 2 },
+            ],
+            samples: [
+              { csvPath: 'Klant/F/J1/csv/J1_vdp1.csv', sampled: 10, matched: 2, pagesSampled: [1, 2, 9], pagesMatched: [1], csvRows: 9 },
+            ],
+            namePointedTo: 'Klant/F/J1/csv/J1_vdp1.csv',
+            operatorMessage,
+          },
+        }}
+      />,
+    )
+    expect(screen.getByText('Chosen by: name')).toBeInTheDocument()
+    const callout = screen.getByTestId('verification-csv-message')
+    expect(callout).toHaveTextContent('This PDF does not match the CSV it was most likely made from.')
+    expect(callout).toHaveTextContent('Choose the right CSV to check again, or have prepress look at the PDF.')
+    expect(callout.className).toContain('whitespace-pre-line')
+    const items = within(screen.getByTestId('verification-csv-candidates')).getAllByRole('listitem')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveTextContent('Klant/F/J1/csv/J1_vdp1.csv')
+    expect(items[0]).toHaveTextContent('score 5')
+    expect(items[0]).toHaveTextContent('2/10')
+    expect(items[1]).toHaveTextContent('score 3')
+    expect(items[1]).not.toHaveTextContent(/\d+\/\d+/)  // no sample for this candidate
+  })
+
+  it('renders a combined-PDF choice without a CSV path', () => {
+    render(
+      <VerificationPanel
+        verification={{
+          ...blockedReport,
+          outcome: 'Passed',
+          csvPath: null,
+          csvChoice: { chosenBy: 'content', candidates: [], samples: [], namePointedTo: null, operatorMessage: null },
+        }}
+      />,
+    )
+    expect(screen.getByText('Chosen by: content')).toBeInTheDocument()
+    expect(screen.queryByTestId('verification-csv-message')).not.toBeInTheDocument()
+  })
+
   it('shows no CSV line when the report has no csvPath', () => {
     render(<VerificationPanel verification={blockedReport} />)
     expect(screen.queryByTestId('verification-csv')).not.toBeInTheDocument()

@@ -69,6 +69,10 @@ export interface VerificationReport {
   rollWarnings?: string[]
   fixedBarcodes?: FixedBarcodeFinding[]
   notes?: string[]
+  /** How the CSV was chosen and what else was considered (absent on older reports). */
+  csvChoice?: CsvChoice | null
+  /** Stable reason code when the job was Blocked without a full check (csv-content-mismatch). */
+  blockReason?: string | null
 }
 
 export interface CsvCandidate {
@@ -76,6 +80,25 @@ export interface CsvCandidate {
   path: string
   score: number
   run: number | null
+}
+
+/** What a CSV candidate's content showed against the PDF's sampled pages. */
+export interface ContentSample {
+  csvPath: string
+  sampled: number
+  matched: number
+  pagesSampled?: number[]
+  pagesMatched: number[]
+  csvRows: number
+}
+
+export interface CsvChoice {
+  chosenBy: 'operator' | 'folder' | 'name' | 'content' | 'name+content'
+  candidates: CsvCandidate[]
+  samples: ContentSample[]
+  namePointedTo?: string | null
+  /** Multi-line message for the operator (mismatch); lines are separated by newlines. */
+  operatorMessage?: string | null
 }
 
 export interface CsvLookupResult {

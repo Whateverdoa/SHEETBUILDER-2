@@ -141,6 +141,33 @@ export function VerificationPanel({ verification, className }: VerificationPanel
         </p>
       )}
 
+      {verification?.csvChoice && (
+        <div className="space-y-1 text-xs" data-testid="verification-csv-choice">
+          <p className="text-slate-600 dark:text-slate-400">Chosen by: {verification.csvChoice.chosenBy}</p>
+          {verification.csvChoice.operatorMessage && (
+            <p
+              className="whitespace-pre-line rounded border border-amber-300 bg-amber-50 p-2 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200"
+              data-testid="verification-csv-message"
+            >
+              {verification.csvChoice.operatorMessage}
+            </p>
+          )}
+          {verification.csvChoice.operatorMessage && verification.csvChoice.candidates.length > 0 && (
+            <ul className="space-y-0.5 text-slate-600 dark:text-slate-400" data-testid="verification-csv-candidates">
+              {verification.csvChoice.candidates.map(candidate => {
+                const sample = verification.csvChoice!.samples.find(s => s.csvPath === candidate.path)
+                return (
+                  <li key={candidate.path} className="break-all">
+                    {candidate.path} · score {candidate.score}
+                    {sample ? ` · ${sample.matched}/${sample.sampled} matched` : ''}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+
       {checked && (notRead > 0 || textNotRead > 0) && (
         <p className="text-xs text-amber-800 dark:text-amber-300">
           {[

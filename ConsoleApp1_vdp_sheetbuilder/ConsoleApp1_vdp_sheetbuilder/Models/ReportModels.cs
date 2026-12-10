@@ -52,7 +52,10 @@ public class ReportSummary
     // Shadow verification (advisory; from the Shadow spool, jobs created in the period)
     public int ShadowScheduled { get; set; }
     public int ShadowCompleted { get; set; }
+    /// <summary>Would-block results other than a CSV mismatch (counted separately in ShadowCsvMismatch).</summary>
     public int ShadowWouldBlock { get; set; }
+    /// <summary>Completed Shadow results whose PDF does not match the CSV it most likely came from.</summary>
+    public int ShadowCsvMismatch { get; set; }
     public int ShadowFailed { get; set; }
     public Dictionary<string, int> ShadowSkippedByReason { get; set; } = new();
     /// <summary>Still waiting or running now (not limited to the period).</summary>
