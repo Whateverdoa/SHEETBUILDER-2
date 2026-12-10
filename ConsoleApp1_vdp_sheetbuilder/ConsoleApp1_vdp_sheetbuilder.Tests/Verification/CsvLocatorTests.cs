@@ -295,4 +295,56 @@ public class CsvLocatorTests : IDisposable
         Assert.Equal("found", r.Status);
         Assert.EndsWith("OPERATOR_VDP.csv", r.CsvPath);
     }
+
+    [Fact]
+    public void Locate_A06616_ThreeVdpCsvs_IsAmbiguousWithScores()
+    {
+        foreach (var f in new[] { "668484_proef.csv", "A06616_668484_combi H80 P150 VDP.csv", "A06616_668484_H80 VDP.csv", "A06616_668484_P150 VDP.csv" })
+            Csv("C/F/A06616_668484/csv/" + f);
+        var r = CsvLocator.Locate("A06616_01 668484 VDP 12x924-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("ambiguous", r.Status);
+        Assert.Equal(3, r.Scored.Count);
+        Assert.Equal(r.Candidates, r.Scored.Select(c => c.Path).ToList());
+        Assert.DoesNotContain(r.Scored, c => c.Path.Contains("proef"));
+        Assert.All(r.Scored, c => Assert.DoesNotContain('\\', c.Path));
+    }
+
+    [Fact]
+    public void Locate_A10958_RunDiffersButSharesHerstel_IsAmbiguousWithOneCandidate()
+    {
+        Csv("C/F/A10958_671223/csv/A10958_671223-HERSTEL VDP 1.csv");
+        var r = CsvLocator.Locate("A10958_02 HERSTEL VDP 2 10x900-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("ambiguous", r.Status);
+        var c = Assert.Single(r.Scored);
+        Assert.Equal(-2, c.Score);
+        Assert.Equal(1, c.Run);
+        Assert.Equal("One possible CSV, but its VDP number differs; it needs a content check.", r.Message);
+    }
+
+    [Fact]
+    public void Locate_ScoreWinner_IsFound_ChosenByName()
+    {
+        Csv("C/F/X12345_1/csv/X12345_H80 VDP.csv");
+        Csv("C/F/X12345_1/csv/X12345_P150 VDP.csv");
+        var r = CsvLocator.Locate("X12345_01 H80 VDP 12x924-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("found", r.Status);
+        Assert.EndsWith("X12345_H80 VDP.csv", r.CsvPath);
+        Assert.Equal("name", r.ChosenBy);
+    }
+
+    [Fact]
+    public void Locate_UniqueCsvInPdfFolder_IsChosenByFolder()
+    {
+        TwoJobFolders();
+        File.WriteAllText(Path.Combine(_root, "C/F/A20435_677251/A20435 677251 GROEN VDP2  20x960-vdp.pdf"), "");
+        var r = CsvLocator.Locate("A20435 677251 GROEN VDP2  20x960-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("found", r.Status);
+        Assert.Equal("name", r.ChosenBy); // two CSVs remain in the folder; the run decides
+        Csv("C/F/A30000_1/csv/A30000_1 VDP.csv");
+        Csv("C/G/A30000_2/csv/A30000_2 VDP.csv");
+        File.WriteAllText(Path.Combine(_root, "C/G/A30000_2/A30000 x VDP-vdp.pdf"), "");
+        var r2 = CsvLocator.Locate("A30000 x VDP-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("found", r2.Status);
+        Assert.Equal("folder", r2.ChosenBy);
+    }
 }

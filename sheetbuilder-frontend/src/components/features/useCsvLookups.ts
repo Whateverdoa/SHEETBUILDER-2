@@ -8,7 +8,7 @@ export type CsvFileState =
   /** csvPath is sent with the upload; display is the path relative to the Cerm root. */
   | { status: 'found'; csvPath: string; display: string }
   /** Not found, ambiguous or lookup error; the operator can pick a CSV starting in startFolder. */
-  | { status: 'missing'; message: string; startFolder: string }
+  | { status: 'missing'; message: string; startFolder: string; candidates: string[] }
 
 const locate = (fileName: string) => apiClient.locateCsv(fileName)
 
@@ -17,15 +17,23 @@ export const parentFolder = (relativePath: string): string => {
   return cut > 0 ? relativePath.slice(0, cut) : ''
 }
 
+/** Possible CSVs best first: the server's scored order when present, else the plain candidate list. */
+export const orderedCandidates = (result: CsvLookupResult): string[] =>
+  result.scored && result.scored.length > 0
+    ? [...result.scored].sort((a, b) => b.score - a.score).map(c => c.path)
+    : result.candidates
+
 const fromLookup = (result: CsvLookupResult): CsvFileState => {
   if (result.status === 'found' && result.csvPath) {
     return { status: 'found', csvPath: result.csvPath, display: result.candidates[0] ?? result.csvPath }
   }
 
-  const firstCandidate = result.candidates[0]
+  const candidates = orderedCandidates(result)
+  const firstCandidate = candidates[0]
   return {
     status: 'missing',
     message: result.message || 'No CSV found for this file.',
+    candidates,
     startFolder: result.nearestFolder ?? (firstCandidate ? parentFolder(parentFolder(firstCandidate)) : ''),
   }
 }
@@ -69,7 +77,7 @@ export function useCsvLookups() {
           (error: unknown) => {
             if (stillWaiting()) {
               const reason = error instanceof Error ? error.message : 'unknown error'
-              update(file, { status: 'missing', message: `CSV lookup failed: ${reason}`, startFolder: '' })
+              update(file, { status: 'missing', message: `CSV lookup failed: ${reason}`, startFolder: '', candidates: [] })
             }
           }
         )

@@ -71,12 +71,23 @@ export interface VerificationReport {
   notes?: string[]
 }
 
+export interface CsvCandidate {
+  /** Relative to the Cerm root, '/' separators. */
+  path: string
+  score: number
+  run: number | null
+}
+
 export interface CsvLookupResult {
   status: 'found' | 'ambiguous' | 'not-found'
   /** Absolute path on the server; send it back unchanged as csvPath. */
   csvPath: string | null
   /** Paths relative to the Cerm root. */
   candidates: string[]
+  /** The possible CSVs with their name score, best first (same order as candidates when ambiguous). */
+  scored?: CsvCandidate[]
+  /** How a found CSV was chosen: by location of the PDF, or by name. */
+  chosenBy?: 'folder' | 'name' | null
   /** Folder (relative to the Cerm root) to start the picker in. */
   nearestFolder: string | null
   message: string

@@ -326,6 +326,32 @@ describe('ProcessingForm CSV lookup', () => {
     expect(screen.getByRole('button', { name: 'Choose CSV on Cerm' })).toBeInTheDocument()
   })
 
+  it('lists the possible CSVs in scored order', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'locateCsv').mockResolvedValue({
+      status: 'ambiguous',
+      csvPath: null,
+      candidates: ['K/F/J/csv/low.csv', 'K/F/J/csv/high.csv'],
+      scored: [
+        { path: 'K/F/J/csv/high.csv', score: 1, run: null },
+        { path: 'K/F/J/csv/low.csv', score: -1, run: null },
+      ],
+      nearestFolder: null,
+      message: 'Several CSVs match; pick one.',
+    })
+
+    const { container } = renderWithClient(<ProcessingForm />)
+    await addFiles(user, container, [pdf('916202 VDP_1-vdp.pdf')])
+
+    const items = await screen.findAllByRole('listitem')
+    expect(items.map(i => i.textContent)).toEqual([
+      expect.stringContaining('K/F/J/csv/high.csv'),
+      expect.stringContaining('K/F/J/csv/low.csv'),
+    ])
+    await user.click(screen.getAllByRole('button', { name: 'Use this CSV' })[0])
+    expect(await screen.findByText('CSV: K/F/J/csv/high.csv')).toBeInTheDocument()
+  })
+
   it('lets the operator pick a CSV on Cerm and sends csvPath and verificationMode with the upload', async () => {
     const user = userEvent.setup()
     vi.spyOn(apiClient, 'locateCsv').mockImplementation((name: string) =>

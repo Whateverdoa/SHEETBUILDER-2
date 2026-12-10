@@ -724,6 +724,19 @@ public sealed class VerificationEndpointTests : IDisposable
     }
 
     [Fact]
+    public async Task Locate_ReturnsScoredAndChosenBy()
+    {
+        await using var app = App();
+        using var client = app.CreateClient();
+
+        var json = await client.GetStringAsync(
+            "/api/verification/locate?fileName=" + Uri.EscapeDataString("916202_1 barcode_VDP_1_35x980-vdp.pdf"));
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        Assert.Equal("name", doc.RootElement.GetProperty("chosenBy").GetString());
+        Assert.Equal(System.Text.Json.JsonValueKind.Array, doc.RootElement.GetProperty("scored").ValueKind);
+    }
+
+    [Fact]
     public async Task Locate_MissingFileName_Returns400()
     {
         await using var app = App();

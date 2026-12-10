@@ -63,6 +63,24 @@ export function CsvFileStatus({ state, picking, disabled = false, onPick, onCanc
         </div>
       )}
 
+      {state.status === 'missing' && !picking && !disabled && state.candidates.length > 0 && (
+        <ul aria-label="Possible CSVs" className="mt-1 space-y-0.5">
+          {state.candidates.map(path => (
+            <li key={path} className="flex items-center justify-between gap-2">
+              <span className="truncate text-slate-600 dark:text-slate-300" title={path}>{path}</span>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-xs px-2 py-0.5 flex-shrink-0"
+                onClick={() => onSelect({ name: path.slice(path.lastIndexOf('/') + 1), relativePath: path, isFolder: false })}
+              >
+                Use this CSV
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+
       {picking && <CsvPicker startFolder={startFolder} onSelect={onSelect} onCancel={onCancelPick} />}
     </div>
   )

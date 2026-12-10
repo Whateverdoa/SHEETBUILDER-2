@@ -33,4 +33,17 @@ public class CsvNameTokensTests
         Assert.Equal(1, run);
         Assert.Contains("HERSTEL", tokens);
     }
+
+    [Fact]
+    public void RunNumberWithThreeDigits_IsNotAToken()
+    {
+        var p = CsvNameTokens.Parse("A10958_01 HERSTEL VDP_100 12x924-vdp.pdf")!;
+        Assert.Equal(100, p.Run);
+        Assert.DoesNotContain("100", p.Tokens);
+        Assert.Contains("HERSTEL", p.Tokens);
+        var (run, tokens) = CsvNameTokens.ParseCsv("A10958_671223 VDP 100.csv");
+        Assert.Equal(100, run);
+        Assert.DoesNotContain("100", tokens);
+        Assert.Contains("671223", tokens);
+    }
 }

@@ -61,10 +61,17 @@ public static class CsvNameTokens
         var rm = RunRx.Match(baseName);
         if (rm.Success) run = int.Parse(rm.Groups[1].Value);
 
-        var tokens = SplitRx.Split(withoutJob)
-            .Where(t => t.Length > 0 && !FormatRx.IsMatch(t) && !VdpRx.IsMatch(t) && !ShortNumberRx.IsMatch(t))
-            .Select(t => t.ToUpperInvariant())
-            .ToList();
+        var parts = SplitRx.Split(withoutJob).Where(t => t.Length > 0).ToList();
+        var tokens = new List<string>();
+        for (var i = 0; i < parts.Count; i++)
+        {
+            var t = parts[i];
+            if (FormatRx.IsMatch(t) || VdpRx.IsMatch(t) || ShortNumberRx.IsMatch(t)) continue;
+            // the run number itself ("VDP_100", or the run read from the name) is not a distinguishing word
+            if (t.All(char.IsDigit) && ((i > 0 && parts[i - 1].Equals("VDP", StringComparison.OrdinalIgnoreCase))
+                                        || (run.HasValue && int.TryParse(t, out var n) && n == run.Value))) continue;
+            tokens.Add(t.ToUpperInvariant());
+        }
         return (run, tokens);
     }
 }

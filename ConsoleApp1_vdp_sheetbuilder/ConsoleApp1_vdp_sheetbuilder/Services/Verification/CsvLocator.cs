@@ -2,7 +2,17 @@ using System.Text.RegularExpressions;
 
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
-public record CsvLookupResult(string Status, string? CsvPath, IReadOnlyList<string> Candidates, string? NearestFolder, string Message);
+/// <summary>A possible CSV with its R3 name score. <c>Path</c> is relative to the Cerm root, with '/' separators.</summary>
+public sealed record CsvCandidate(string Path, int Score, int? Run);
+
+public record CsvLookupResult(string Status, string? CsvPath, IReadOnlyList<string> Candidates, string? NearestFolder, string Message)
+{
+    /// <summary>The possible CSVs, best first (same order as <see cref="Candidates"/> when ambiguous).</summary>
+    public IReadOnlyList<CsvCandidate> Scored { get; init; } = [];
+
+    /// <summary>"folder" or "name" when a CSV was found.</summary>
+    public string? ChosenBy { get; init; }
+}
 
 /// <summary>
 /// Finds the CSV a VDP PDF was made from: &lt;root&gt;/&lt;customer&gt;/&lt;format&gt;/&lt;job folder&gt;/csv/*.csv.
@@ -61,15 +71,17 @@ public static class CsvLocator
         string Rel(string p) => Path.GetRelativePath(root, p).Replace(Path.DirectorySeparatorChar, '/');
 
         List<string> matches;
+        var byLocation = false;
         try
         {
             matches = Task.Run(() =>
                 {
                     // R1's extra listings get a shared slice of the lookup budget; the rest is left for the csv listings
                     var r1Budget = TimeSpan.FromSeconds(Math.Max(1, options.LookupTimeoutSeconds) * 0.4);
-                    var picked = PickFolders(index.Fs, root, folders, pdf, out _, r1Budget);
+                    var picked = PickFolders(index.Fs, root, folders, pdf, out var located, r1Budget);
+                    byLocation = located;
                     var ignore = (options.CsvIgnoreWords ?? Array.Empty<string>()).Where(w => !string.IsNullOrWhiteSpace(w)).ToArray();
-                    return picked.SelectMany(f => DropIgnored(CsvsIn(index.Fs, Path.Combine(root, f), run), ignore)).ToList();
+                    return picked.SelectMany(f => DropIgnored(CsvsIn(index.Fs, Path.Combine(root, f)), ignore)).ToList();
                 })
                 .WaitAsync(TimeSpan.FromSeconds(Math.Max(1, options.LookupTimeoutSeconds)), ct)
                 .GetAwaiter().GetResult();
@@ -77,14 +89,32 @@ public static class CsvLocator
         catch (TimeoutException) { return NotFound(TimedOut); }
         catch (OperationCanceledException) { return NotFound(Cancelled); }
 
-        if (matches.Count == 1)
+        if (matches.Count > 0)
         {
-            return new CsvLookupResult("found", matches[0], new[] { Rel(matches[0]) }, null, "CSV found.");
-        }
-        if (matches.Count > 1)
-        {
-            return new CsvLookupResult("ambiguous", null, matches.Select(Rel).ToList(), null,
-                "Several CSVs match; pick one.");
+            var scored = Score(pdf, matches.Select(m => (Path: m, Rel: Rel(m)))).ToList();
+            var best = scored[0];
+            var runConflict = pdf.Run is { } pr && best.Run is { } br && pr != br;
+            if (!runConflict && (scored.Count == 1 || best.Score - scored[1].Score >= 2))
+            {
+                var chosenBy = matches.Count == 1 && byLocation ? "folder" : "name";
+                return new CsvLookupResult("found", best.Full, new[] { best.Rel }, null, "CSV found.")
+                {
+                    Scored = new[] { new CsvCandidate(best.Rel, best.Score, best.Run) },
+                    ChosenBy = chosenBy,
+                };
+            }
+
+            var possible = scored.Where(c => c.Possible).ToList();
+            if (possible.Count > 0)
+            {
+                return new CsvLookupResult("ambiguous", null, possible.Select(c => c.Rel).ToList(), null,
+                    possible.Count == 1
+                        ? "One possible CSV, but its VDP number differs; it needs a content check."
+                        : "Several CSVs match; pick one.")
+                {
+                    Scored = possible.Select(c => new CsvCandidate(c.Rel, c.Score, c.Run)).ToList(),
+                };
+            }
         }
         return NotFound(folders.Count > 0
             ? "Job folder found but no matching CSV in its csv folder."
@@ -155,7 +185,37 @@ public static class CsvLocator
         return kept.Count > 0 ? kept : csvs;
     }
 
-    private static List<string> CsvsIn(CermFs fs, string jobDir, int? run)
+    private sealed record ScoredCsv(string Full, string Rel, int Score, int? Run, bool Possible);
+
+    /// <summary>
+    /// R3: scores each CSV against the PDF name, best first. VDP number equal +3, different -3; each shared distinctive token +2,
+    /// each distinctive CSV token missing from the PDF -1. A token every candidate has is not distinctive (unless there is only one candidate).
+    /// A candidate is possible unless its run differs and it shares no distinctive token (a run mismatch alone scores -3; sharing a token lifts it above that).
+    /// Name-only penalties never rule a candidate out: A06616's combi CSV scores -3 on tokens alone and must still be offered.
+    /// </summary>
+    private static IEnumerable<ScoredCsv> Score(PdfName pdf, IEnumerable<(string Path, string Rel)> csvs)
+    {
+        var parsed = csvs.Select(c =>
+        {
+            var (run, tokens) = CsvNameTokens.ParseCsv(Path.GetFileName(c.Path));
+            return (c.Path, c.Rel, Run: run, Tokens: tokens.ToHashSet());
+        }).ToList();
+        var pdfTokens = pdf.Tokens.ToHashSet();
+        bool Distinctive(string t) => parsed.Count == 1 || !parsed.All(p => p.Tokens.Contains(t));
+
+        var result = parsed.Select(p =>
+        {
+            var runDiffers = pdf.Run is { } x && p.Run is { } y && x != y;
+            var runScore = pdf.Run is { } a && p.Run is { } b ? (a == b ? 3 : -3) : 0;
+            var shared = p.Tokens.Count(t => pdfTokens.Contains(t) && Distinctive(t));
+            var missing = p.Tokens.Count(t => !pdfTokens.Contains(t) && Distinctive(t));
+            var score = runScore + 2 * shared - missing;
+            return new ScoredCsv(p.Path, p.Rel, score, p.Run, runDiffers ? shared > 0 : true);
+        });
+        return result.OrderByDescending(c => c.Score).ThenBy(c => c.Rel, StringComparer.Ordinal);
+    }
+
+    private static List<string> CsvsIn(CermFs fs, string jobDir)
     {
         List<string> files;
         try
@@ -172,13 +232,6 @@ public static class CsvLocator
             return new List<string>();
         }
 
-        int? RunOf(string f)
-        {
-            return CsvNameTokens.ParseCsv(Path.GetFileName(f)).Run;
-        }
-
-        if (run.HasValue) return files.Where(f => RunOf(f) == run.Value).ToList();
-        if (files.Count == 1) return files;
-        return files.Where(f => RunOf(f) == null).ToList();
+        return files;
     }
 }
