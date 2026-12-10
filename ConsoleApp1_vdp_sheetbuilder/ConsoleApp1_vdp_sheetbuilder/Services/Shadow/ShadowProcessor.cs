@@ -99,7 +99,7 @@ public sealed class ShadowProcessor
         string csv;
         CsvChoice choice;
         var unconfirmed = false;                 // picked by name or folder, R4 unavailable: a Blocked is downgraded
-        ContentSample? mismatch = null;          // R4 rejected the name pick (D1), unless it is a df_naar_csv CSV
+        ContentSample? mismatch = null;          // R4 rejected the name pick: D1 when the full check could use the CSV
         string? uploaded = null;                 // the CSV sent with the upload, resolved inside the Cerm root
         if (m.CsvPath is { } chosen)
         {
@@ -147,7 +147,13 @@ public sealed class ShadowProcessor
                 lookupChosenBy = lookup.ChosenBy ?? "name";
             }
 
-            if (!_verification.ContentPickEnabled)
+            // df_naar_csv CSVs stay on their own advisory path: R4 was not tuned on their per-roll markers.
+            var skipContent = !_verification.ContentPickEnabled
+                              || (namePick is not null
+                                  ? IsDfNaarCsv(namePick)
+                                  : lookup.Scored.Count > 0 && lookup.Scored.All(c =>
+                                      CermBrowser.ResolveCsvPath(root, c.Path) is { } full && IsDfNaarCsv(full)));
+            if (skipContent)
             {
                 if (namePick is null) return ShadowResult.Skipped(m, "csv-ambiguous", lookup.Message, now);
                 csv = namePick;
@@ -174,6 +180,13 @@ public sealed class ShadowProcessor
                     case ContentVerdict.Confirmed when candidates.FirstOrDefault(c => c.RelativePath == content.CsvPath) is { AbsolutePath: not null } hit:
                         csv = hit.AbsolutePath;
                         choice = hit.RelativePath == pickRel ? Choice("name+content") : Choice("content", pickRel);
+                        break;
+                    case ContentVerdict.Ambiguous when namePick is not null
+                                                       && content.Samples.FirstOrDefault(x => x.CsvPath == pickRel) is { } own
+                                                       && Passes(own):
+                        // The name pick holds the PDF's content; a sibling that does too does not make it wrong.
+                        csv = namePick;
+                        choice = Choice("name+content");
                         break;
                     case ContentVerdict.Ambiguous:
                         return ShadowResult.Skipped(m, "csv-ambiguous",
@@ -245,7 +258,7 @@ public sealed class ShadowProcessor
 
         if (mismatch is { } sample)
         {
-            if (read?.Layout != CsvLayout.DfNaarCsv)
+            if (read?.Csv is not null)
             {
                 // D1: the full check is not run on a CSV the content rejected.
                 var message = CsvChoiceMessages.Mismatch(choice, sample, m.FileName);
@@ -253,9 +266,12 @@ public sealed class ShadowProcessor
                 return Done(Ended(VerificationOutcome.Blocked, CsvChoiceMessages.MismatchWhat, null, relative)
                     with { BlockReason = BlockReasons.CsvContentMismatch });
             }
-            // df_naar_csv CSVs never get the D1 block: they stay on their own (advisory) path, with a note.
+            // A CSV the full check cannot use (unreadable, unrecognised or df_naar_csv layout) never gets the D1
+            // block: it keeps the result it would have had, with the content evidence as a note.
             var note = $"Content check did not match the picked CSV ({sample.Matched} of {sample.Sampled} sampled values).";
-            var result = DfNaarCsvOrNotChecked(read, relative);
+            var result = unreadable is not null
+                ? Ended(VerificationOutcome.Blocked, $"CSV could not be read: {unreadable.Message}", null, relative)
+                : DfNaarCsvOrNotChecked(read!, relative);
             return Done(result with { Notes = result.Notes.Append(note).ToList() });
         }
 
@@ -298,6 +314,19 @@ public sealed class ShadowProcessor
     private static VerificationReport Ended(VerificationOutcome outcome, string headline, string? reason, string? csvPath) =>
         new(outcome, headline, VerificationMode.Rolls, 0, 0, 0, Array.Empty<LaneFinding>(), Array.Empty<RowProblem>())
         { NotCheckedReason = reason, CsvPath = csvPath };
+
+    /// <summary>True when the CSV reads as df_naar_csv layout; an unreadable CSV is not (R4 and the full check decide).</summary>
+    private static bool IsDfNaarCsv(string path)
+    {
+        try
+        {
+            return VerificationCsv.Read(path).Layout == CsvLayout.DfNaarCsv;
+        }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 
     private bool Passes(ContentSample s) => s.Sampled > 0 && (double)s.Matched / s.Sampled >= _verification.ContentMatchThreshold;
 
