@@ -35,6 +35,12 @@ public class VerificationOptions
     public int FallbackRows { get; set; } = 10;
     /// <summary>CSV names containing one of these as a whole token (e.g. "..._proef.csv") are ignored when picking a CSV, unless nothing else is left.</summary>
     public string[] CsvIgnoreWords { get; set; } = new[] { "proef", "proof", "test" };
+    /// <summary>R4: pick/confirm a CSV by sampling PDF pages against the candidates.</summary>
+    public bool ContentPickEnabled { get; set; } = true;
+    /// <summary>R4: share of sampled values that must sit in the candidate's matching lane.</summary>
+    public double ContentMatchThreshold { get; set; } = 0.8;
+    /// <summary>R4: at most this many candidates are checked, in the order given.</summary>
+    public int ContentCheckMaxCandidates { get; set; } = 5;
     public int LookupTimeoutSeconds { get; set; } = 3;
     /// <summary>Max wait for a miss-triggered job-folder index refresh (a full Cerm scan takes ~10 s).</summary>
     public int IndexRefreshWaitSeconds { get; set; } = 20;

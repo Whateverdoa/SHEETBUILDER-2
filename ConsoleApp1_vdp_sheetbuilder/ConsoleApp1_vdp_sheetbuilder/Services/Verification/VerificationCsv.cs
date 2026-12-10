@@ -120,11 +120,7 @@ public sealed class VerificationCsv
 
     public static CsvReadResult Read(string path, bool includeDfNaarCsvData)
     {
-        var text = File.ReadAllText(path, Encoding.UTF8).TrimStart('﻿');
-        var firstLineEnd = text.IndexOfAny(new[] { '\r', '\n' });
-        var headerLine = firstLineEnd < 0 ? text : text[..firstLineEnd];
-        var delimiter = headerLine.Contains(',') ? ',' : headerLine.Contains(';') ? ';' : ',';
-        var records = Parse(text, delimiter);
+        var records = ReadRecords(path);
         if (records.Count == 0 || records[0].All(string.IsNullOrWhiteSpace))
             throw new InvalidDataException("CSV is empty; expected a header such as Kolom_1,pdf_1,omschrijving_1,...");
         var header = records[0].Select(h => h.Trim()).ToArray();
@@ -165,6 +161,16 @@ public sealed class VerificationCsv
             lanes[k - 1] = lane!;
         }
         return new CsvReadResult(CsvLayout.Supported, new VerificationCsv(header, laneOf, lanes, rows), null, null);
+    }
+
+    /// <summary>Every record of the file (header first), split like <see cref="Read(string)"/> does.</summary>
+    internal static List<string[]> ReadRecords(string path)
+    {
+        var text = File.ReadAllText(path, Encoding.UTF8).TrimStart('﻿');
+        var firstLineEnd = text.IndexOfAny(new[] { '\r', '\n' });
+        var headerLine = firstLineEnd < 0 ? text : text[..firstLineEnd];
+        var delimiter = headerLine.Contains(',') ? ',' : headerLine.Contains(';') ? ';' : ',';
+        return Parse(text, delimiter);
     }
 
     private static string? RecogniseLane(int k, List<(string Base, int Index)> columns, string[] header, out Lane? lane)
