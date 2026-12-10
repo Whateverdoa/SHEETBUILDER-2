@@ -6,6 +6,7 @@ using ConsoleApp1_vdp_sheetbuilder.Services.Imposition;
 using iText.Kernel.Pdf;
 using PageSize = iText.Kernel.Geom.PageSize;
 using Path = System.IO.Path;
+using PdfName = iText.Kernel.Pdf.PdfName;
 using iText.Kernel.Pdf.Canvas;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.FileProviders;

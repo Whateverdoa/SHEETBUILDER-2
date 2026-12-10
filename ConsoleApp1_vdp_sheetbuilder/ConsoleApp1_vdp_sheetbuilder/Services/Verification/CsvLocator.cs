@@ -1,5 +1,3 @@
-using System.Text.RegularExpressions;
-
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
 public record CsvLookupResult(string Status, string? CsvPath, IReadOnlyList<string> Candidates, string? NearestFolder, string Message);
@@ -11,11 +9,6 @@ public record CsvLookupResult(string Status, string? CsvPath, IReadOnlyList<stri
 /// </summary>
 public static class CsvLocator
 {
-    private static readonly Regex JobRx = new(@"^([A-Z]-?\d{5,6}|[A-Z]?\d{5,6})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    // "VDP 15x945" is a format, not run 15
-    private static readonly Regex RunRx = new(@"vdp[ _-]?(\d+)(?!\d*x)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex CopySuffixRx = new(@"\s*\(\d+\)\s*(?=\.pdf$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
     private const string TimedOut = "Lookup timed out; browse Cerm to pick the CSV.";
     private const string Cancelled = "Lookup cancelled.";
 
@@ -32,21 +25,19 @@ public static class CsvLocator
 
     public static CsvLookupResult Locate(string uploadedFileName, VerificationOptions options, CermJobIndex index, CancellationToken ct)
     {
-        var name = CopySuffixRx.Replace(Path.GetFileName(uploadedFileName ?? string.Empty), string.Empty);
-        var jm = JobRx.Match(name);
-        if (!jm.Success)
+        var pdf = CsvNameTokens.Parse(uploadedFileName ?? string.Empty);
+        if (pdf == null)
         {
             return NotFound("No job number found in the file name.");
         }
-        var job = jm.Value;
-        int? run = null;
-        var rm = RunRx.Match(name);
-        if (rm.Success) run = int.Parse(rm.Groups[1].Value);
+        var job = pdf.Job;
+        var run = pdf.Run;
 
         if (ct.IsCancellationRequested) return NotFound(Cancelled);
 
         var root = Path.GetFullPath(options.CermRoot);
-        var folders = index.FindJobFolders(job);
+        List<string> FindFolders() => pdf.JobVariants.SelectMany(index.FindJobFolders).Distinct().ToList();
+        var folders = FindFolders();
         if (folders.Count == 0)
         {
             // never built, or the job is newer than the index: refresh (shared) and look again
@@ -62,7 +53,7 @@ public static class CsvLocator
             {
                 return NotFound($"Cerm folder not available: {options.CermRoot}");
             }
-            folders = index.FindJobFolders(job);
+            folders = FindFolders();
         }
 
         string Rel(string p) => Path.GetRelativePath(root, p).Replace(Path.DirectorySeparatorChar, '/');
@@ -112,8 +103,7 @@ public static class CsvLocator
 
         int? RunOf(string f)
         {
-            var m = RunRx.Match(Path.GetFileNameWithoutExtension(f));
-            return m.Success ? int.Parse(m.Groups[1].Value) : null;
+            return CsvNameTokens.ParseCsv(Path.GetFileName(f)).Run;
         }
 
         if (run.HasValue) return files.Where(f => RunOf(f) == run.Value).ToList();

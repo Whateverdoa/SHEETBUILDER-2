@@ -40,6 +40,14 @@ public class CsvLocatorTests : IDisposable
     }
 
     [Fact]
+    public void Locate_ZeroPaddedJobNumber_FindsUnpaddedFolder()
+    {
+        Csv("C/F/A23129_678834/csv/A23129_678834 VDP.csv");
+        var r = CsvLocator.Locate("A023129_01 A5 stickervel Kerstman 4x840-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("found", r.Status);
+    }
+
+    [Fact]
     public void Locate_IgnoresBrowserCopySuffix()
     {
         Csv("C/F/916202_612503/csv/916202_612503 VDP_1.csv");
