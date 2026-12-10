@@ -263,4 +263,36 @@ public class CsvLocatorTests : IDisposable
             CsvLocator.DropIgnored(new[] { "/a/x_OPERATOR_VDP.csv", "/a/x_Proef.csv", "/a/contest.csv" }, words));
         Assert.Equal(new[] { "/a/x_proef.csv" }, CsvLocator.DropIgnored(new[] { "/a/x_proef.csv" }, words));
     }
+
+    [Fact]
+    public void Locate_FolderListingHangs_KeepsAllFolders_NotTimedOut()
+    {
+        TwoJobFolders();
+        using var release = new ManualResetEventSlim();
+        var o = new VerificationOptions { CermRoot = _root, IndexRefreshWaitSeconds = 5, LookupTimeoutSeconds = 1 };
+        var fs = new CermFs(CermFs.Real.Dirs, p =>
+        {
+            if (Path.GetFileName(p) == "csv") return CermFs.Real.Files(p);
+            release.Wait();
+            return Array.Empty<string>();
+        });
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var r = CsvLocator.Locate("A20435 BLAUW VDP1  20x960-vdp.pdf", o, new CermJobIndex(o, fs), CancellationToken.None);
+        sw.Stop();
+        release.Set();
+        Assert.Equal("ambiguous", r.Status);
+        Assert.Equal(2, r.Candidates.Count);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(3), sw.Elapsed.ToString());
+    }
+
+    [Fact]
+    public void Locate_BlankIgnoreWord_IsIgnored()
+    {
+        Csv("C/F/A23713_678483/csv/A23713_678483_lijst_OPERATOR_VDP.csv");
+        Csv("C/F/A23713_678483/csv/A23713_678483_lijst_proef.csv");
+        var o = new VerificationOptions { CermRoot = _root, CsvIgnoreWords = new[] { "", "  ", "proef" } };
+        var r = CsvLocator.Locate("A23713_01 Maandstickers_42x966-vdp.pdf", o, CancellationToken.None);
+        Assert.Equal("found", r.Status);
+        Assert.EndsWith("OPERATOR_VDP.csv", r.CsvPath);
+    }
 }

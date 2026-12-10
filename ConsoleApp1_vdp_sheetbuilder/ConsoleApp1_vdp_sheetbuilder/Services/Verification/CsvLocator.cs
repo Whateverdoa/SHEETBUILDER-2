@@ -65,8 +65,10 @@ public static class CsvLocator
         {
             matches = Task.Run(() =>
                 {
-                    var picked = PickFolders(index.Fs, root, folders, pdf, out _);
-                    var ignore = options.CsvIgnoreWords ?? Array.Empty<string>();
+                    // R1's extra listings get a shared slice of the lookup budget; the rest is left for the csv listings
+                    var r1Budget = TimeSpan.FromSeconds(Math.Max(1, options.LookupTimeoutSeconds) * 0.4);
+                    var picked = PickFolders(index.Fs, root, folders, pdf, out _, r1Budget);
+                    var ignore = (options.CsvIgnoreWords ?? Array.Empty<string>()).Where(w => !string.IsNullOrWhiteSpace(w)).ToArray();
                     return picked.SelectMany(f => DropIgnored(CsvsIn(index.Fs, Path.Combine(root, f), run), ignore)).ToList();
                 })
                 .WaitAsync(TimeSpan.FromSeconds(Math.Max(1, options.LookupTimeoutSeconds)), ct)
@@ -96,20 +98,30 @@ public static class CsvLocator
     /// <summary>
     /// Narrows several job folders to the one(s) the PDF belongs to: first those whose listing holds the PDF itself
     /// (<paramref name="byLocation"/> = true), else those whose name contains a 6-digit token of the PDF name, else all.
-    /// A step that would leave nothing is skipped; a listing that fails gives no signal for that folder.
+    /// A step that would leave nothing is skipped; a listing that fails, or does not answer within the shared
+    /// <paramref name="budget"/> (unbounded when null), gives no signal for that folder.
     /// </summary>
-    internal static IReadOnlyList<string> PickFolders(CermFs fs, string root, IReadOnlyList<string> folders, PdfName name, out bool byLocation)
+    internal static IReadOnlyList<string> PickFolders(CermFs fs, string root, IReadOnlyList<string> folders, PdfName name, out bool byLocation, TimeSpan? budget = null)
     {
         byLocation = false;
         if (folders.Count <= 1) return folders;
 
         var wanted = new[] { name.BaseName + "-vdp", name.BaseName };
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         bool Holds(string folder)
         {
             try
             {
-                return fs.Files(Path.Combine(root, folder)).Any(f =>
+                bool List() => fs.Files(Path.Combine(root, folder)).Any(f =>
                     wanted.Contains(Path.GetFileNameWithoutExtension(f), StringComparer.OrdinalIgnoreCase));
+                if (budget is not { } b) return List();
+                var left = b - clock.Elapsed;
+                if (left <= TimeSpan.Zero) return false;
+                return Task.Run(List).WaitAsync(left).GetAwaiter().GetResult();
+            }
+            catch (TimeoutException)
+            {
+                return false;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
