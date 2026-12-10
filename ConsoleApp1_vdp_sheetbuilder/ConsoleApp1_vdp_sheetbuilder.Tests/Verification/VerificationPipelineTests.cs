@@ -492,6 +492,74 @@ public sealed class VerificationPipelineTests : IDisposable
         Assert.Equal("NotChecked", (await Stored(app, jobId))!.Outcome);
     }
 
+    private static async Task<HttpResponseMessage> Recheck(HttpClient client, string jobId, string csvPath)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/shadow/jobs/{jobId}/recheck")
+        {
+            Content = JsonContent.Create(new { csvPath })
+        };
+        request.Headers.Add("X-Shadow-Token", ShadowToken);
+        return await client.SendAsync(request);
+    }
+
+    [Fact]
+    public async Task Recheck_WithCandidateCsv_RequeuesAndResultHasChosenByOperator()
+    {
+        var chosen = WriteJobCsv("chosen.csv");
+        var elsewhere = Path.Combine(_cermRoot, "Klant/Formaat/Z9/csv");
+        Directory.CreateDirectory(elsewhere);
+        File.Move(chosen, Path.Combine(elsewhere, "chosen.csv"));   // not a sibling: the content check cannot find it
+        WriteJobCsv($"{Job}_vdp1.csv", Other);                      // the name pick holds other values
+        await using var app = ShadowApp();
+
+        var (entry, client, jobId) = await RunShadowAsync(app, MatchingPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf");
+        using var _c = client;
+        Assert.Equal("csv-content-mismatch", entry.ReasonCode);
+
+        using var response = await Recheck(client, jobId, "Klant/Formaat/Z9/csv/chosen.csv");
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal("Queued", (await ShadowEntry(client, jobId))!.Status);
+        Assert.True(await ProcessShadowOnce(app));
+        var after = (await ShadowEntry(client, jobId))!;
+        Assert.Equal(("Completed", "Passed"), (after.Status, after.Outcome));
+        Assert.Equal("operator", after.Report!.CsvChoice!.ChosenBy);
+        Assert.Equal("Klant/Formaat/Z9/csv/chosen.csv", after.Report.CsvPath);
+        Assert.Equal(Pages, after.Report.RowsChecked);
+    }
+
+    [Fact]
+    public async Task Recheck_NoKeptInput_Is404()
+    {
+        WriteJobCsv("chosen.csv");
+        await using var app = ShadowApp();
+        using var client = app.CreateClient();
+
+        using var response = await Recheck(client, "does-not-exist", $"{JobCsvFolder}/chosen.csv");
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("../x.csv")]
+    [InlineData("/etc/passwd")]
+    [InlineData("C/F/J/csv/x.txt")]
+    [InlineData("Klant/Formaat/A12345/csv/missing.csv")]
+    public async Task Recheck_PathOutsideCerm_Is400_AndNothingIsQueued(string csvPath)
+    {
+        WriteJobCsv($"{Job}_vdp1.csv", Other);
+        await using var app = ShadowApp();
+        var (entry, client, jobId) = await RunShadowAsync(app, MatchingPdf($"{Job}_vdp1.pdf"), $"{Job}_vdp1.pdf");
+        using var _c = client;
+        Assert.Equal("csv-content-mismatch", entry.ReasonCode);
+
+        using var response = await Recheck(client, jobId, csvPath);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("Completed", (await ShadowEntry(client, jobId))!.Status);   // still the old result, not Queued
+        Assert.False(await ProcessShadowOnce(app));
+    }
+
     [Fact]
     public async Task Shadow_NamePickRejected_SiblingConfirmed_IsChosenByContent_NamePointedToThePick()
     {

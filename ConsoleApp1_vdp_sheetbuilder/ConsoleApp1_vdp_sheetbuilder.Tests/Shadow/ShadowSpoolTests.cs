@@ -67,6 +67,45 @@ public class ShadowSpoolTests : IDisposable
         Assert.Equal(("Skipped", "spool-full"), (skipped.Status, skipped.ReasonCode));
     }
 
+    private static ShadowResult MismatchResult(ShadowManifest m, DateTimeOffset now) =>
+        new(m.JobId, m.FileName, "Completed", "Blocked", "headline", "csv-content-mismatch", null, "a/b.csv",
+            m.CreatedAt, now, m.Attempts, null);
+
+    private ShadowClaim StageAndClaim(ShadowSpool spool, string jobId)
+    {
+        spool.Stage(jobId, Source(), "a.pdf", null, VerificationPolicy.Shadow);
+        return spool.TryClaimNext()!;
+    }
+
+    [Fact]
+    public void Spool_MismatchResult_KeepsInputPdf_OtherResultsDoNot()
+    {
+        var spool = Spool();
+        var mismatch = StageAndClaim(spool, "job1");
+        Assert.True(spool.Publish(mismatch, MismatchResult(mismatch.Manifest, _clock.Now)));
+        Assert.True(File.Exists(spool.InputPdf("job1")));
+
+        var other = StageAndClaim(spool, "job2");
+        Assert.True(spool.Publish(other, ShadowResult.Skipped(other.Manifest, "csv-not-found", "none", _clock.Now)));
+        Assert.False(File.Exists(spool.InputPdf("job2")));
+    }
+
+    [Fact]
+    public void Spool_KeptInput_RemovedAfterKeepHours()
+    {
+        var spool = Spool(new ShadowOptions { KeepMismatchInputHours = 72 });
+        var claim = StageAndClaim(spool, "job1");
+        spool.Publish(claim, MismatchResult(claim.Manifest, _clock.Now));
+
+        _clock.Now += TimeSpan.FromHours(71);
+        spool.Cleanup();
+        Assert.True(File.Exists(spool.InputPdf("job1")));    // within the keep window, also past the 1-day orphan age
+
+        _clock.Now += TimeSpan.FromHours(2);
+        spool.Cleanup();
+        Assert.False(File.Exists(spool.InputPdf("job1")));
+    }
+
     [Fact]
     public void Claim_IsExclusive()
     {

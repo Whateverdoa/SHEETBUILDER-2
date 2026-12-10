@@ -26,6 +26,8 @@ public class ShadowOptions
     /// <summary>Jobs waiting or running at most; beyond this new jobs are Skipped (spool-full).</summary>
     public int MaxQueued { get; set; } = 50;
     public int RetentionDays { get; set; } = 14;
+    /// <summary>A job that ended in csv-content-mismatch keeps its input PDF this long, so an operator can recheck it.</summary>
+    public int KeepMismatchInputHours { get; set; } = 72;
 }
 
 public enum ShadowStageResult { Staged, SpoolFull, Failed }
@@ -214,10 +216,33 @@ public sealed class ShadowSpool
         if (!HoldsClaim(claim)) return false;
         WriteAtomic(ResultFile(claim.Manifest.JobId), result);
         TryDelete(RunningFile(claim.Manifest.JobId));
-        TryDelete(InputPdf(claim.Manifest.JobId));
+        if (result.ReasonCode != MismatchReason) TryDelete(InputPdf(claim.Manifest.JobId)); // kept for a recheck
         TryDelete(InputCsv(claim.Manifest.JobId));
         return true;
     }
+
+    private const string MismatchReason = "csv-content-mismatch";
+
+    /// <summary>True when the job's input PDF was kept after a csv-content-mismatch result.</summary>
+    public bool HasKeptInput(string jobId) => File.Exists(InputPdf(jobId));
+
+    /// <summary>
+    /// Queues a new manifest for a job whose input was kept, with an operator-chosen CSV (relative to the Cerm root).
+    /// Its result replaces the old one. Failed: no kept input, or the job is already waiting or running.
+    /// </summary>
+    public ShadowStageResult Recheck(string jobId, string relativeCsv)
+    {
+        EnsureFolders();
+        if (!HasKeptInput(jobId) || File.Exists(QueueFile(jobId)) || File.Exists(RunningFile(jobId))) return ShadowStageResult.Failed;
+        var previous = TryRead<ShadowResult>(ResultFile(jobId));
+        var active = Directory.EnumerateFiles(Queue, "*.json").Count() + Directory.EnumerateFiles(Running, "*.json").Count();
+        if (active >= _options.MaxQueued) return ShadowStageResult.SpoolFull;
+        WriteAtomic(QueueFile(jobId), new ShadowManifest(jobId, previous?.FileName ?? jobId, relativeCsv,
+            VerificationPolicy.Shadow, Now));
+        return ShadowStageResult.Staged;
+    }
+
+    public bool IsActive(string jobId) => File.Exists(QueueFile(jobId)) || File.Exists(RunningFile(jobId));
 
     private bool HoldsClaim(ShadowClaim claim)
     {
@@ -225,7 +250,7 @@ public sealed class ShadowSpool
         return current?.ClaimToken is not null && current.ClaimToken == claim.Manifest.ClaimToken;
     }
 
-    /// <summary>Removes results past retention, and inputs and temporary files no record refers to (older than a day).</summary>
+    /// <summary>Removes results past retention, kept mismatch inputs past their keep time, and inputs and temporary files no record refers to (older than a day).</summary>
     public int Cleanup()
     {
         EnsureFolders();
@@ -241,7 +266,15 @@ public sealed class ShadowSpool
         var orphanAge = Now - TimeSpan.FromDays(1);
         foreach (var file in Directory.EnumerateFiles(Inputs).Concat(Directory.EnumerateFiles(Root, "*.tmp", SearchOption.AllDirectories)))
         {
-            if (active.Contains(Path.GetFileNameWithoutExtension(file)!)) continue;
+            var id = Path.GetFileNameWithoutExtension(file)!;
+            if (active.Contains(id)) continue;
+            if (file.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)
+                && TryRead<ShadowResult>(ResultFile(id)) is { ReasonCode: MismatchReason } kept)
+            {
+                // Kept for a recheck: its own, longer clock (from the result, not the file's age).
+                if (kept.FinishedAt + TimeSpan.FromHours(_options.KeepMismatchInputHours) < Now && TryDelete(file)) removed++;
+                continue;
+            }
             if (new DateTimeOffset(File.GetLastWriteTimeUtc(file), TimeSpan.Zero) < orphanAge && TryDelete(file)) removed++;
         }
         return removed;

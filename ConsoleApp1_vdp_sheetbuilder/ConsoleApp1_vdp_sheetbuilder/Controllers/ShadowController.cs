@@ -1,4 +1,5 @@
 using ConsoleApp1_vdp_sheetbuilder.Services.Shadow;
+using ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 using Microsoft.AspNetCore.Cors;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
@@ -17,10 +18,13 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
         private readonly ShadowSpool _spool;
         private readonly ShadowOptions _options;
 
-        public ShadowController(ShadowSpool spool, IOptions<ShadowOptions> options)
+        private readonly VerificationOptions _verification;
+
+        public ShadowController(ShadowSpool spool, IOptions<ShadowOptions> options, IOptions<VerificationOptions> verification)
         {
             _spool = spool;
             _options = options.Value;
+            _verification = verification.Value;
         }
 
         private bool Allowed() => ShadowAccess.IsAllowed(HttpContext.Connection.RemoteIpAddress,
@@ -61,6 +65,25 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 entry.Message, entry.CsvPath, entry.CreatedAt, entry.FinishedAt, entry.Attempts,
                 report = _spool.Report(jobId)
             });
+        }
+
+        public sealed record RecheckRequest(string? CsvPath);
+
+        /// <summary>Queues a csv-content-mismatch job again with an operator-chosen CSV (relative to the Cerm root).</summary>
+        [HttpPost("jobs/{jobId}/recheck")]
+        public IActionResult Recheck(string jobId, [FromBody] RecheckRequest request)
+        {
+            if (!Allowed()) return StatusCode(StatusCodes.Status403Forbidden);
+            if (!_spool.HasKeptInput(jobId)) return NotFound();
+            var full = string.IsNullOrWhiteSpace(request?.CsvPath) ? null : CermBrowser.ResolveCsvPath(_verification.CermRoot, request.CsvPath);
+            if (full is null || !System.IO.File.Exists(full)) return BadRequest("csvPath must be an existing .csv file under the Cerm root.");
+            if (_spool.IsActive(jobId)) return Conflict("This job is already waiting or running.");
+            return _spool.Recheck(jobId, request!.CsvPath!.Trim()) switch
+            {
+                ShadowStageResult.Staged => Accepted(),
+                ShadowStageResult.SpoolFull => StatusCode(StatusCodes.Status503ServiceUnavailable, "Shadow queue is full."),
+                _ => NotFound()
+            };
         }
     }
 }
