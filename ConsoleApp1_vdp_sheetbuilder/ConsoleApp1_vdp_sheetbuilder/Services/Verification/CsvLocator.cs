@@ -7,7 +7,10 @@ public sealed record CsvCandidate(string Path, int Score, int? Run);
 
 public record CsvLookupResult(string Status, string? CsvPath, IReadOnlyList<string> Candidates, string? NearestFolder, string Message)
 {
-    /// <summary>The possible CSVs, best first (same order as <see cref="Candidates"/> when ambiguous).</summary>
+    /// <summary>
+    /// The possible CSVs, best first (same order as <see cref="Candidates"/> when ambiguous). When found, the pick
+    /// comes first, followed by the other possible CSVs (<see cref="Candidates"/> then holds only the pick).
+    /// </summary>
     public IReadOnlyList<CsvCandidate> Scored { get; init; } = [];
 
     /// <summary>"folder" or "name" when a CSV was found.</summary>
@@ -99,7 +102,9 @@ public static class CsvLocator
                 var chosenBy = matches.Count == 1 && byLocation ? "folder" : "name";
                 return new CsvLookupResult("found", best.Full, new[] { best.Rel }, null, "CSV found.")
                 {
-                    Scored = new[] { new CsvCandidate(best.Rel, best.Score, best.Run) },
+                    // the pick first, then the other possible CSVs: R4 may confirm a sibling, and D1 lists them
+                    Scored = scored.Take(1).Concat(scored.Skip(1).Where(c => c.Possible))
+                        .Select(c => new CsvCandidate(c.Rel, c.Score, c.Run)).ToList(),
                     ChosenBy = chosenBy,
                 };
             }

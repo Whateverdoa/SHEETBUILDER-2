@@ -409,11 +409,13 @@ public sealed class VerificationPipelineTests : IDisposable
     }
 
     /// <summary>A CSV in the A12345 job folder holding only the given rows (1-based) of <see cref="V"/>.</summary>
-    private string WriteJobCsv(string name, params int[] rows)
+    private string WriteJobCsv(string name, params int[] rows) => WriteJobCsv(name, V, rows);
+
+    private string WriteJobCsv(string name, Func<int, int, string> valueOf, params int[] rows)
     {
         var sb = new StringBuilder("Kolom_1,pdf_1,omschrijving_1,Kolom_2,pdf_2,omschrijving_2\n");
         foreach (var r in rows.Length == 0 ? Enumerable.Range(1, Pages) : rows)
-            sb.Append($"{V(r, 1)},leeg.pdf,rol 1,{V(r, 2)},leeg.pdf,rol 2\n");
+            sb.Append($"{valueOf(r, 1)},leeg.pdf,rol 1,{valueOf(r, 2)},leeg.pdf,rol 2\n");
         var dir = Path.Combine(_cermRoot, JobCsvFolder);
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, name);
@@ -488,6 +490,46 @@ public sealed class VerificationPipelineTests : IDisposable
         using var dl = await client.GetAsync($"/api/pdf/jobs/{jobId}/download");
         Assert.Equal(HttpStatusCode.OK, dl.StatusCode);
         Assert.Equal("NotChecked", (await Stored(app, jobId))!.Outcome);
+    }
+
+    [Fact]
+    public async Task Shadow_NamePickRejected_SiblingConfirmed_IsChosenByContent_NamePointedToThePick()
+    {
+        WriteJobCsv($"{Job}_BLAUW_vdp1.csv", Other);            // the name pick holds other values
+        WriteJobCsv($"{Job}_GEEL_vdp1.csv");                    // the sibling holds the PDF's values
+        await using var app = ShadowApp();
+
+        var (entry, client, _) = await RunShadowAsync(app, MatchingPdf($"{Job}_BLAUW_vdp1.pdf"), $"{Job}_BLAUW_vdp1.pdf");
+        using var _c = client;
+
+        Assert.Equal(("Completed", "Passed"), (entry.Status, entry.Outcome));
+        var report = entry.Report!;
+        Assert.Equal($"{JobCsvFolder}/{Job}_GEEL_vdp1.csv", report.CsvPath);
+        Assert.Equal(Pages, report.RowsChecked);
+        Assert.Equal("content", report.CsvChoice!.ChosenBy);
+        Assert.Equal($"{JobCsvFolder}/{Job}_BLAUW_vdp1.csv", report.CsvChoice.NamePointedTo);
+        Assert.Equal(new[] { $"{JobCsvFolder}/{Job}_BLAUW_vdp1.csv", $"{JobCsvFolder}/{Job}_GEEL_vdp1.csv" },
+            report.CsvChoice.Candidates.Select(c => c.Path).ToArray());
+    }
+
+    [Fact]
+    public async Task Shadow_D1Report_ListsTheSiblingCandidates()
+    {
+        WriteJobCsv($"{Job}_BLAUW_vdp1.csv");
+        WriteJobCsv($"{Job}_GEEL_vdp1.csv");
+        await using var app = ShadowApp();
+
+        var (entry, client, _) = await RunShadowAsync(app, OtherPdf($"{Job}_BLAUW_vdp1.pdf"), $"{Job}_BLAUW_vdp1.pdf");
+        using var _c = client;
+
+        Assert.Equal("csv-content-mismatch", entry.ReasonCode);
+        var choice = entry.Report!.CsvChoice!;
+        Assert.Equal("name", choice.ChosenBy);
+        Assert.Equal($"{JobCsvFolder}/{Job}_BLAUW_vdp1.csv", entry.Report.CsvPath);
+        Assert.Equal(new[] { $"{JobCsvFolder}/{Job}_BLAUW_vdp1.csv", $"{JobCsvFolder}/{Job}_GEEL_vdp1.csv" },
+            choice.Candidates.Select(c => c.Path).ToArray());
+        Assert.Equal(2, choice.Samples.Count);
+        Assert.Contains("shared words BLAUW", choice.OperatorMessage);
     }
 
     [Fact]

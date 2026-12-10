@@ -352,6 +352,25 @@ describe('ProcessingForm CSV lookup', () => {
     expect(await screen.findByText('CSV: K/F/J/csv/high.csv')).toBeInTheDocument()
   })
 
+  it('shows a found lookup as its pick, without listing the scored siblings', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(apiClient, 'locateCsv').mockResolvedValue({
+      ...found,
+      scored: [
+        { path: 'Klant/F/916202 job/csv/916202 VDP_1.csv', score: 3, run: 1 },
+        { path: 'Klant/F/916202 job/csv/916202 extra VDP_1.csv', score: 4, run: 1 },
+      ],
+      chosenBy: 'name',
+    })
+
+    const { container } = renderWithClient(<ProcessingForm />)
+    await addFiles(user, container, [pdf('916202 VDP_1-vdp.pdf')])
+
+    expect(await screen.findByText('CSV: Klant/F/916202 job/csv/916202 VDP_1.csv')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Use this CSV' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/916202 extra VDP_1\.csv/)).not.toBeInTheDocument()
+  })
+
   it('lets the operator pick a CSV on Cerm and sends csvPath and verificationMode with the upload', async () => {
     const user = userEvent.setup()
     vi.spyOn(apiClient, 'locateCsv').mockImplementation((name: string) =>

@@ -333,6 +333,19 @@ public class CsvLocatorTests : IDisposable
     }
 
     [Fact]
+    public void Locate_ScoreWinner_IsFound_ScoredHasThePickFirstThenSiblings()
+    {
+        Csv("C/F/X12345_1/csv/X12345_H80 VDP.csv");
+        Csv("C/F/X12345_1/csv/X12345_P150 VDP.csv");
+        Csv("C/F/X12345_1/csv/X12345_proef.csv");
+        var r = CsvLocator.Locate("X12345_01 H80 VDP 12x924-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("found", r.Status);
+        Assert.Equal("C/F/X12345_1/csv/X12345_H80 VDP.csv", Assert.Single(r.Candidates));
+        Assert.Equal(new[] { "C/F/X12345_1/csv/X12345_H80 VDP.csv", "C/F/X12345_1/csv/X12345_P150 VDP.csv" },
+            r.Scored.Select(c => c.Path).ToArray());
+    }
+
+    [Fact]
     public void Locate_UniqueCsvInPdfFolder_IsChosenByFolder()
     {
         TwoJobFolders();
