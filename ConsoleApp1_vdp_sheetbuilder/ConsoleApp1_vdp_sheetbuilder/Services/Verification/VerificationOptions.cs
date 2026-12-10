@@ -33,6 +33,8 @@ public class VerificationOptions
     public int RollBoundaryRows { get; set; } = 5;
     /// <summary>First/last rows checked when the CSV has no roll structure.</summary>
     public int FallbackRows { get; set; } = 10;
+    /// <summary>CSV names containing one of these as a whole token (e.g. "..._proef.csv") are ignored when picking a CSV, unless nothing else is left.</summary>
+    public string[] CsvIgnoreWords { get; set; } = new[] { "proef", "proof", "test" };
     public int LookupTimeoutSeconds { get; set; } = 3;
     /// <summary>Max wait for a miss-triggered job-folder index refresh (a full Cerm scan takes ~10 s).</summary>
     public int IndexRefreshWaitSeconds { get; set; } = 20;

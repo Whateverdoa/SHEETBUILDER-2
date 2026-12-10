@@ -169,4 +169,98 @@ public class CsvLocatorTests : IDisposable
         Assert.Equal("found", CsvLocator.Locate("916202_1 x_VDP_1.pdf", o, index, CancellationToken.None).Status);
         Assert.Equal(1, scans);
     }
+
+    private void TwoJobFolders()
+    {
+        foreach (var f in new[] { "A20435_677245", "A20435_677251" })
+        {
+            Csv($"C/F/{f}/csv/{f} VDP_1.csv");
+            Csv($"C/F/{f}/csv/{f} VDP_2.csv");
+        }
+    }
+
+    [Theory]
+    [InlineData("A20435 677245 BLAUW VDP1  20x960-vdp.pdf", "A20435_677245 VDP_1.csv")]
+    [InlineData("A20435 677251 GROEN VDP2  20x960-vdp.pdf", "A20435_677251 VDP_2.csv")]
+    public void Locate_TwoJobFolders_PicksTheOneHoldingThePdf(string upload, string expectedCsv)
+    {
+        TwoJobFolders();
+        File.WriteAllText(Path.Combine(_root, "C/F/A20435_677245/A20435 677245 BLAUW VDP1  20x960-vdp.pdf"), "");
+        File.WriteAllText(Path.Combine(_root, "C/F/A20435_677251/A20435 677251 GROEN VDP2  20x960-vdp.pdf"), "");
+        var r = CsvLocator.Locate(upload, Opts(), CancellationToken.None);
+        Assert.Equal("found", r.Status);
+        Assert.EndsWith(expectedCsv, r.CsvPath);
+    }
+
+    [Fact]
+    public void Locate_TwoJobFolders_NoPdfOnCerm_UsesOrderNumberInName()
+    {
+        TwoJobFolders();
+        var r = CsvLocator.Locate("A20435 677245 BLAUW VDP1  20x960-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("found", r.Status);
+        Assert.EndsWith("A20435_677245 VDP_1.csv", r.CsvPath);
+    }
+
+    [Fact]
+    public void Locate_DropsProefCsv()
+    {
+        Csv("C/F/A23713_678483/csv/A23713_678483_lijst_gesorteerd_OPERATOR_VDP.csv");
+        Csv("C/F/A23713_678483/csv/A23713_678483_lijst_proef.csv");
+        var r = CsvLocator.Locate("A23713_01 Maandstickers_42x966-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("found", r.Status);
+        Assert.EndsWith("OPERATOR_VDP.csv", r.CsvPath);
+    }
+
+    [Fact]
+    public void Locate_OnlyProefCsv_IsKept()
+    {
+        Csv("C/F/A23713_678483/csv/x_proef.csv");
+        var r = CsvLocator.Locate("A23713_01 Maandstickers_42x966-vdp.pdf", Opts(), CancellationToken.None);
+        Assert.Equal("found", r.Status);
+        Assert.EndsWith("x_proef.csv", r.CsvPath);
+    }
+
+    [Fact]
+    public void Locate_FolderListingThrows_KeepsAllFolders()
+    {
+        TwoJobFolders();
+        var o = Opts();
+        var fs = new CermFs(CermFs.Real.Dirs, p =>
+            Path.GetFileName(p) == "csv" ? CermFs.Real.Files(p) : throw new IOException("share gone"));
+        var r = CsvLocator.Locate("A20435 BLAUW VDP1  20x960-vdp.pdf", o, new CermJobIndex(o, fs), CancellationToken.None);
+        Assert.Equal("ambiguous", r.Status);
+        Assert.Equal(2, r.Candidates.Count);
+    }
+
+    [Fact]
+    public void PickFolders_ByLocation_SetsFlag()
+    {
+        TwoJobFolders();
+        File.WriteAllText(Path.Combine(_root, "C/F/A20435_677251/A20435 677251 GROEN VDP2  20x960-vdp.pdf"), "");
+        var name = CsvNameTokens.Parse("A20435 677251 GROEN VDP2  20x960-vdp.pdf")!;
+        var folders = new[] { "C/F/A20435_677245", "C/F/A20435_677251" };
+        var picked = CsvLocator.PickFolders(CermFs.Real, Path.GetFullPath(_root), folders, name, out var byLocation);
+        Assert.Equal(new[] { "C/F/A20435_677251" }, picked);
+        Assert.True(byLocation);
+    }
+
+    [Fact]
+    public void PickFolders_ByOrderNumber_DoesNotSetFlag()
+    {
+        TwoJobFolders();
+        var name = CsvNameTokens.Parse("A20435 677251 GROEN VDP2  20x960-vdp.pdf")!;
+        var folders = new[] { "C/F/A20435_677245", "C/F/A20435_677251" };
+        var picked = CsvLocator.PickFolders(CermFs.Real, Path.GetFullPath(_root), folders, name, out var byLocation);
+        Assert.Equal(new[] { "C/F/A20435_677251" }, picked);
+        Assert.False(byLocation);
+    }
+
+    [Fact]
+    public void DropIgnored_WholeTokensOnly_AndNarrowOnly()
+    {
+        var words = new[] { "proef", "proof", "test" };
+        Assert.Equal(new[] { "/a/x_OPERATOR_VDP.csv", "/a/contest.csv" },
+            CsvLocator.DropIgnored(new[] { "/a/x_OPERATOR_VDP.csv", "/a/x_Proef.csv", "/a/contest.csv" }, words));
+        Assert.Equal(new[] { "/a/x_proef.csv" }, CsvLocator.DropIgnored(new[] { "/a/x_proef.csv" }, words));
+    }
 }

@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace ConsoleApp1_vdp_sheetbuilder.Services.Verification;
 
 public record CsvLookupResult(string Status, string? CsvPath, IReadOnlyList<string> Candidates, string? NearestFolder, string Message);
@@ -62,7 +64,11 @@ public static class CsvLocator
         try
         {
             matches = Task.Run(() =>
-                    folders.SelectMany(f => CsvsIn(index.Fs, Path.Combine(root, f), run)).ToList())
+                {
+                    var picked = PickFolders(index.Fs, root, folders, pdf, out _);
+                    var ignore = options.CsvIgnoreWords ?? Array.Empty<string>();
+                    return picked.SelectMany(f => DropIgnored(CsvsIn(index.Fs, Path.Combine(root, f), run), ignore)).ToList();
+                })
                 .WaitAsync(TimeSpan.FromSeconds(Math.Max(1, options.LookupTimeoutSeconds)), ct)
                 .GetAwaiter().GetResult();
         }
@@ -82,6 +88,59 @@ public static class CsvLocator
             ? "Job folder found but no matching CSV in its csv folder."
             : $"No job folder starting with {job} found on Cerm.",
             folders.Count > 0 ? folders[0] : null);
+    }
+
+    private static readonly Regex WordSplitRx = new(@"[ _\-+.]+", RegexOptions.Compiled);
+    private static readonly Regex SixDigitRx = new(@"^\d{6}$", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Narrows several job folders to the one(s) the PDF belongs to: first those whose listing holds the PDF itself
+    /// (<paramref name="byLocation"/> = true), else those whose name contains a 6-digit token of the PDF name, else all.
+    /// A step that would leave nothing is skipped; a listing that fails gives no signal for that folder.
+    /// </summary>
+    internal static IReadOnlyList<string> PickFolders(CermFs fs, string root, IReadOnlyList<string> folders, PdfName name, out bool byLocation)
+    {
+        byLocation = false;
+        if (folders.Count <= 1) return folders;
+
+        var wanted = new[] { name.BaseName + "-vdp", name.BaseName };
+        bool Holds(string folder)
+        {
+            try
+            {
+                return fs.Files(Path.Combine(root, folder)).Any(f =>
+                    wanted.Contains(Path.GetFileNameWithoutExtension(f), StringComparer.OrdinalIgnoreCase));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        var byFile = folders.Where(Holds).ToList();
+        if (byFile.Count > 0)
+        {
+            byLocation = true;
+            return byFile;
+        }
+
+        var orderNumbers = name.Tokens.Where(t => SixDigitRx.IsMatch(t)).ToList();
+        if (orderNumbers.Count > 0)
+        {
+            var byNumber = folders.Where(f =>
+                orderNumbers.Any(n => Path.GetFileName(f).Contains(n, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (byNumber.Count > 0) return byNumber;
+        }
+        return folders;
+    }
+
+    /// <summary>Drops CSVs with an ignore word (e.g. "proef") as a whole token in the file name; never drops all of them.</summary>
+    internal static IReadOnlyList<string> DropIgnored(IReadOnlyList<string> csvs, IReadOnlyCollection<string> ignoreWords)
+    {
+        if (csvs.Count == 0 || ignoreWords.Count == 0) return csvs;
+        var kept = csvs.Where(c => !WordSplitRx.Split(Path.GetFileNameWithoutExtension(c))
+            .Any(t => ignoreWords.Contains(t, StringComparer.OrdinalIgnoreCase))).ToList();
+        return kept.Count > 0 ? kept : csvs;
     }
 
     private static List<string> CsvsIn(CermFs fs, string jobDir, int? run)
