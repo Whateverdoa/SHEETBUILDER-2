@@ -12,24 +12,29 @@ export function formatFileSize(bytes: number): string {
 }
 
 /**
- * Format duration string to human readable format
+ * Format milliseconds for people: "0.3s", "4.5s", "12s", "2m 05s", "1h 02m".
+ * Under 10 s it keeps a tenth, so a fast job never reads as "0s".
+ */
+export function formatMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '–'
+  if (ms < 10_000) return `${(Math.round(ms / 100) / 10).toFixed(1)}s`
+  const total = Math.round(ms / 1000)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`
+  return `${s}s`
+}
+
+/**
+ * Format a server duration ("00:00:15.5990975") to human readable format
  */
 export function formatDuration(duration: string): string {
-  // Duration comes as "00:00:15.5990975" format
   const parts = duration.split(':')
   if (parts.length !== 3) return duration
-  
-  const hours = parseInt(parts[0])
-  const minutes = parseInt(parts[1])
-  const seconds = Math.round(parseFloat(parts[2]))
-  
-  if (hours > 0) {
-    return `${hours}h ${minutes}m ${seconds}s`
-  } else if (minutes > 0) {
-    return `${minutes}m ${seconds}s`
-  } else {
-    return `${seconds}s`
-  }
+  const ms = ((parseInt(parts[0]) * 60 + parseInt(parts[1])) * 60 + parseFloat(parts[2])) * 1000
+  return formatMs(ms)
 }
 
 /**

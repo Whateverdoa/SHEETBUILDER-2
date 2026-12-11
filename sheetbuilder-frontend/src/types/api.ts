@@ -148,7 +148,10 @@ export interface PdfProcessingResponse {
   message?: string
   outputFileName?: string
   downloadUrl?: string | null
+  /** Imposition only, as measured by the server ("hh:mm:ss.fff"). */
   processingTime: string
+  /** What the operator waited: upload + imposition + check, measured in the browser. */
+  totalTimeMs?: number
   inputPages: number
   outputPages: number
   jobId?: string

@@ -205,7 +205,7 @@ describe('ApiClient Upload', () => {
         'job-123',
         expect.objectContaining({ onProgress: expect.any(Function) })
       )
-      expect(result).toEqual(expected)
+      expect(result).toEqual({ ...expected, totalTimeMs: expect.any(Number) })
     })
 
     it('returns cached result when start response includes result', async () => {
@@ -231,7 +231,7 @@ describe('ApiClient Upload', () => {
       const result = await apiClient.processPdf(request, progressCallback)
 
       expect(waitSpy).not.toHaveBeenCalled()
-      expect(result).toEqual(expected)
+      expect(result).toEqual({ ...expected, totalTimeMs: expect.any(Number) })
     })
 
     it('resumes existing job from local storage when completed', async () => {
@@ -271,7 +271,7 @@ describe('ApiClient Upload', () => {
 
       expect(startSpy).not.toHaveBeenCalled()
       expect(waitSpy).not.toHaveBeenCalled()
-      expect(result).toEqual(expected)
+      expect(result).toEqual({ ...expected, totalTimeMs: expect.any(Number) })
     })
 
     it('surfacing backend failures as ApiError', async () => {
@@ -573,7 +573,7 @@ describe('ApiClient Upload', () => {
       const result = await apiClient.processPdf(request, progressCallback)
 
       expect(waitSpy).not.toHaveBeenCalled()
-      expect(result).toEqual(blockedResult)
+      expect(result).toEqual({ ...blockedResult, totalTimeMs: expect.any(Number) })
     })
   })
 })

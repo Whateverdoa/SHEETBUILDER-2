@@ -3,7 +3,7 @@ import { Download, CheckCircle, Clock, FileText, ArrowRight, ShieldAlert } from 
 import { Card, CardContent, Button } from '../ui'
 import { FixedBarcodeConfirmForm, OverrideForm, VerificationPanel } from './VerificationPanel'
 import type { ConfirmFixedResponse, PdfProcessingResponse } from '../../types'
-import { formatDuration, formatRelativeTime } from '../../utils'
+import { formatDuration, formatMs, formatRelativeTime } from '../../utils'
 import { useDownloadFile } from '../../services'
 import toast from 'react-hot-toast'
 
@@ -122,9 +122,19 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
                       <span>Output:</span>
                       <span className="font-medium">{result.outputPages} sheets</span>
                     </div>
-                    <div className="flex items-center space-x-1">
+                    <div
+                      className="flex items-center space-x-1"
+                      title="Total: upload, imposition and check, as you waited for it. Imposition: the sheet building alone."
+                    >
                       <Clock className="w-3 h-3" />
-                      <span>{formatDuration(result.processingTime)}</span>
+                      {result.totalTimeMs != null ? (
+                        <span>
+                          {formatMs(result.totalTimeMs)}
+                          <span className="text-slate-400"> (imposition {formatDuration(result.processingTime)})</span>
+                        </span>
+                      ) : (
+                        <span>imposition {formatDuration(result.processingTime)}</span>
+                      )}
                     </div>
                   </div>
 

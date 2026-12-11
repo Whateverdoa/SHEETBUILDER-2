@@ -13,6 +13,19 @@ import type {
   ConfirmFixedResponse,
 } from '../types'
 
+/**
+ * One bar for the whole job: the upload fills the first part, the server's
+ * imposition progress the rest, so the bar never jumps back.
+ */
+export const UPLOAD_SHARE = 40
+
+export function overallPercent(phase: 'upload' | 'processing', percent: number): number {
+  const p = Math.max(0, Math.min(100, percent))
+  return phase === 'upload'
+    ? Math.round((p * UPLOAD_SHARE) / 100)
+    : Math.round(UPLOAD_SHARE + (p * (100 - UPLOAD_SHARE)) / 100)
+}
+
 export class ApiError extends Error {
   public status?: number
   public response?: Response
@@ -223,7 +236,9 @@ export class ApiClient {
       return this.activeJobPromises.get(fingerprint)!
     }
 
+    const startedAt = performance.now()
     const jobPromise = this.executeProcessPdf(request, fingerprint, onUploadProgress)
+      .then((result) => ({ ...result, totalTimeMs: Math.round(performance.now() - startedAt) }))
       .finally(() => {
         this.activeJobPromises.delete(fingerprint)
       })
@@ -299,7 +314,7 @@ export class ApiClient {
       onUploadProgress?.({
         loaded: 0,
         total: request.pdfFile.size,
-        percentage: 0,
+        percentage: UPLOAD_SHARE,
         stage: 'processing',
         stageLabel: 'Reattaching to existing job...',
       })
@@ -307,7 +322,7 @@ export class ApiClient {
       onUploadProgress?.({
         loaded: request.pdfFile.size,
         total: request.pdfFile.size,
-        percentage: 10,
+        percentage: UPLOAD_SHARE,
         stage: 'processing',
         stageLabel: 'Processing started...',
       })
@@ -352,7 +367,7 @@ export class ApiClient {
           onUploadProgress({
             loaded: event.loaded,
             total: event.total,
-            percentage: Math.round((event.loaded / event.total) * 100),
+            percentage: overallPercent('upload', (event.loaded / event.total) * 100),
             currentChunk: 1,
             totalChunks: 1,
             stage: 'uploading',
@@ -529,7 +544,7 @@ export class ApiClient {
     onUploadProgress?.({
       loaded: 0,
       total: request.pdfFile.size,
-      percentage: 0,
+      percentage: UPLOAD_SHARE,
       stage: 'processing',
       stageLabel: 'Reattaching to existing job...',
     })
@@ -680,7 +695,7 @@ export class ApiClient {
   }
 
   private toUploadProgress(progress: ProcessingProgressEvent): UploadProgress {
-    const percentage = Math.max(0, Math.min(100, Math.round(progress.percentageComplete)))
+    const percentage = overallPercent('processing', progress.percentageComplete)
     const stage = this.mapStage(progress.stage)
     const stageLabel = this.describeStage(progress)
 

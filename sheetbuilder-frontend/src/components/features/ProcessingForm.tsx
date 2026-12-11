@@ -17,6 +17,7 @@ import type {
   CsvSource,
 } from '../../types'
 import toast from 'react-hot-toast'
+import { formatMs } from '../../utils'
 
 const processingSchema = z.object({
   rotationAngle: z.number().min(0).max(360),
@@ -309,7 +310,7 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
       
       // Calculate total time and show completion summary
       const totalTime = queueStartTime ? Date.now() - queueStartTime.getTime() : 0
-      const totalTimeFormatted = new Date(totalTime).toISOString().substr(11, 8)
+      const totalTimeFormatted = formatMs(totalTime)
       const successCount = results.filter(r => r.success).length
       const failedCount = results.length - successCount
       const blockedCount = results.filter(r => r.verification?.outcome === 'Blocked').length
