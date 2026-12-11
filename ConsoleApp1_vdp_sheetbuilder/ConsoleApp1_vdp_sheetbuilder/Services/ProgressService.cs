@@ -170,27 +170,50 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 yield break;
             }
 
+            var first = true;
             while (!cancellationToken.IsCancellationRequested)
             {
                 ProcessingProgress? progress = null;
+                var tcs = new TaskCompletionSource<ProcessingProgress>();
+
+                if (!_subscribers.TryGetValue(jobId, out var subscribers))
+                {
+                    // Job might have been cleaned up
+                    break;
+                }
+
+                // A fast job can be finished before the client subscribes. The first time round, hand out the
+                // job's current state too. The waiter is registered under the same lock UpdateProgress notifies
+                // under, so an update that lands between the snapshot and the wait is not lost.
+                ProcessingProgress? current = null;
+                lock (subscribers)
+                {
+                    subscribers.Add(tcs);
+                    if (first && _jobs.TryGetValue(jobId, out var snapshotJob))
+                    {
+                        current = snapshotJob.Progress;
+                    }
+                }
+
+                if (first)
+                {
+                    first = false;
+                    if (current != null)
+                    {
+                        yield return current;
+                        if (Enum.TryParse<ProcessingStage>(current.Stage, out var currentStage) && IsFinal(currentStage))
+                        {
+                            lock (subscribers)
+                            {
+                                subscribers.Remove(tcs);
+                            }
+                            yield break;
+                        }
+                    }
+                }
 
                 try
                 {
-                    var tcs = new TaskCompletionSource<ProcessingProgress>();
-
-                    if (_subscribers.TryGetValue(jobId, out var subscribers))
-                    {
-                        lock (subscribers)
-                        {
-                            subscribers.Add(tcs);
-                        }
-                    }
-                    else
-                    {
-                        // Job might have been cleaned up
-                        break;
-                    }
-
                     // Wait for next progress update or timeout
                     using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                     using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
