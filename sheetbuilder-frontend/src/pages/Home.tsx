@@ -2,6 +2,10 @@ import { useState } from 'react'
 import { ProcessingForm, ProcessingResults } from '../components/features'
 import type { PdfProcessingResponse } from '../types'
 
+// Set by `npm run build` (package.json version, git commit), so the header shows which build Django serves.
+const APP_VERSION = import.meta.env.VITE_APP_VERSION ?? 'dev'
+const APP_COMMIT = import.meta.env.VITE_GIT_COMMIT ?? 'dev'
+
 export function Home() {
   const [results, setResults] = useState<PdfProcessingResponse[]>([])
 
@@ -35,8 +39,11 @@ export function Home() {
               >
                 Back to Django
               </a>
-              <span className="text-sm text-slate-500 dark:text-slate-400">
-                v1.0.0
+              <span
+                className="text-sm text-slate-500 dark:text-slate-400"
+                title={`Build ${APP_COMMIT}`}
+              >
+                v{APP_VERSION} · {APP_COMMIT}
               </span>
             </div>
           </div>

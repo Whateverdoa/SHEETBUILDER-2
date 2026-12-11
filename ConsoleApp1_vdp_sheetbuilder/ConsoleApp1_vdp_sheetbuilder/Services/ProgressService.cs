@@ -10,6 +10,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         void UpdateProgress(string jobId, ProcessingProgress progress);
         void UpdateStage(string jobId, ProcessingStage stage, string operation = "");
         void CompleteJob(string jobId, PdfProcessingResponse result);
+        /// <summary>Ends a job whose sheets were produced but whose CSV check blocked it (stage VerificationFailed).</summary>
+        void BlockJob(string jobId, PdfProcessingResponse result);
         void FailJob(string jobId, string errorMessage);
         JobStatus? GetJobStatus(string jobId);
         IAsyncEnumerable<ProcessingProgress> SubscribeToProgress(string jobId, CancellationToken cancellationToken);
@@ -21,11 +23,13 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
         private readonly ConcurrentDictionary<string, JobStatus> _jobs = new();
         private readonly ConcurrentDictionary<string, List<TaskCompletionSource<ProcessingProgress>>> _subscribers = new();
         private readonly ILogger<ProgressService> _logger;
+        private readonly IJobHistoryService? _jobHistoryService;
         private readonly Timer _cleanupTimer;
 
-        public ProgressService(ILogger<ProgressService> logger)
+        public ProgressService(ILogger<ProgressService> logger, IJobHistoryService? jobHistoryService = null)
         {
             _logger = logger;
+            _jobHistoryService = jobHistoryService;
             // Clean up old jobs every 5 minutes
             _cleanupTimer = new Timer(CleanupCallback, null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
         }
@@ -52,26 +56,28 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             if (!_jobs.TryGetValue(jobId, out var job)) return;
 
             progress.JobId = jobId;
-            job.Progress = progress;
 
-            // Notify all subscribers
-            if (_subscribers.TryGetValue(jobId, out var subscribers))
+            if (!_subscribers.TryGetValue(jobId, out var subscribers))
             {
-                lock (subscribers)
-                {
-                    foreach (var subscriber in subscribers.ToList())
-                    {
-                        try
-                        {
-                            subscriber.SetResult(progress);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogWarning(ex, "Failed to notify progress subscriber for job {JobId}", jobId);
-                        }
-                    }
-                    subscribers.Clear();
-                }
+                job.Progress = progress;
+                return;
+            }
+
+            // Take the waiters out under the lock and wake them after it. A woken subscriber registers its next
+            // waiter straight away; clearing the list after waking them used to throw that new waiter away, so
+            // the stream heard nothing more until its 30-second timeout.
+            List<TaskCompletionSource<ProcessingProgress>> waiting;
+            lock (subscribers)
+            {
+                job.Progress = progress;
+                waiting = subscribers.ToList();
+                subscribers.Clear();
+            }
+
+            foreach (var subscriber in waiting)
+            {
+                // A waiter whose own timeout already cancelled it is skipped.
+                subscriber.TrySetResult(progress);
             }
         }
 
@@ -107,6 +113,30 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
 
             var duration = job.EndTime.Value - job.StartTime;
             _logger.LogInformation("✅ Job {JobId} completed in {Duration:F1}s", jobId, duration.TotalSeconds);
+
+            // Persist to database
+            _ = _jobHistoryService?.CompleteJobAsync(jobId, result);
+        }
+
+        public void BlockJob(string jobId, PdfProcessingResponse result)
+        {
+            if (!_jobs.TryGetValue(jobId, out var job)) return;
+
+            job.Stage = ProcessingStage.VerificationFailed;
+            job.EndTime = DateTime.UtcNow;
+            job.Result = result;
+
+            var progress = job.Progress ?? new ProcessingProgress { JobId = jobId };
+            progress.Stage = nameof(ProcessingStage.VerificationFailed);
+            progress.PercentageComplete = 100;
+            progress.CurrentOperation = result.Verification?.Headline ?? "Verification failed";
+
+            UpdateProgress(jobId, progress);
+
+            _logger.LogWarning("⛔ Job {JobId} blocked by verification: {Headline}", jobId, result.Verification?.Headline);
+
+            // The sheets were produced; job history records the processing, JobVerification the block.
+            _ = _jobHistoryService?.CompleteJobAsync(jobId, result);
         }
 
         public void FailJob(string jobId, string errorMessage)
@@ -124,6 +154,9 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             UpdateProgress(jobId, progress);
 
             _logger.LogError("❌ Job {JobId} failed: {Error}", jobId, errorMessage);
+
+            // Persist to database
+            _ = _jobHistoryService?.FailJobAsync(jobId, errorMessage);
         }
 
         public JobStatus? GetJobStatus(string jobId)
@@ -139,27 +172,50 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 yield break;
             }
 
+            var first = true;
             while (!cancellationToken.IsCancellationRequested)
             {
                 ProcessingProgress? progress = null;
+                var tcs = new TaskCompletionSource<ProcessingProgress>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                if (!_subscribers.TryGetValue(jobId, out var subscribers))
+                {
+                    // Job might have been cleaned up
+                    break;
+                }
+
+                // A fast job can be finished before the client subscribes. The first time round, hand out the
+                // job's current state too. The waiter is registered under the same lock UpdateProgress notifies
+                // under, so an update that lands between the snapshot and the wait is not lost.
+                ProcessingProgress? current = null;
+                lock (subscribers)
+                {
+                    subscribers.Add(tcs);
+                    if (first && _jobs.TryGetValue(jobId, out var snapshotJob))
+                    {
+                        current = snapshotJob.Progress;
+                    }
+                }
+
+                if (first)
+                {
+                    first = false;
+                    if (current != null)
+                    {
+                        yield return current;
+                        if (Enum.TryParse<ProcessingStage>(current.Stage, out var currentStage) && IsFinal(currentStage))
+                        {
+                            lock (subscribers)
+                            {
+                                subscribers.Remove(tcs);
+                            }
+                            yield break;
+                        }
+                    }
+                }
 
                 try
                 {
-                    var tcs = new TaskCompletionSource<ProcessingProgress>();
-
-                    if (_subscribers.TryGetValue(jobId, out var subscribers))
-                    {
-                        lock (subscribers)
-                        {
-                            subscribers.Add(tcs);
-                        }
-                    }
-                    else
-                    {
-                        // Job might have been cleaned up
-                        break;
-                    }
-
                     // Wait for next progress update or timeout
                     using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                     using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
@@ -184,13 +240,16 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
 
                     // Check if job is completed
                     if (_jobs.TryGetValue(jobId, out var job) &&
-                        (job.Stage == ProcessingStage.Completed || job.Stage == ProcessingStage.Failed))
+                        IsFinal(job.Stage))
                     {
                         break;
                     }
                 }
             }
         }
+
+        public static bool IsFinal(ProcessingStage stage) =>
+            stage is ProcessingStage.Completed or ProcessingStage.Failed or ProcessingStage.VerificationFailed;
 
         public void CleanupOldJobs()
         {

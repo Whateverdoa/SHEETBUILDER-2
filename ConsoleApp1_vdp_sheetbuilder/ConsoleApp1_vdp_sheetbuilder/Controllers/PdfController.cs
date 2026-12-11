@@ -1,6 +1,9 @@
 using Microsoft.AspNetCore.Mvc;
+using ConsoleApp1_vdp_sheetbuilder.Data.Entities;
 using ConsoleApp1_vdp_sheetbuilder.Models;
 using ConsoleApp1_vdp_sheetbuilder.Services;
+using ConsoleApp1_vdp_sheetbuilder.Services.Verification;
+using Microsoft.Extensions.Options;
 using System.Text.Json;
 using System.Text;
 using System.IO;
@@ -15,16 +18,48 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
         private readonly IPdfProcessingService _pdfProcessingService;
         private readonly IProgressService _progressService;
         private readonly IUploadReliabilityService _uploadReliabilityService;
+        private readonly IJobHistoryService _jobHistoryService;
         private readonly ILogger<PdfController> _logger;
-        private readonly IWebHostEnvironment _environment;
+        private readonly JobFileStorage _storage;
+        private readonly IServiceScopeFactory _scopeFactory;
+        private readonly IJobVerificationStore _verificationStore;
+        private readonly VerificationOptions _verification;
 
-        public PdfController(IPdfProcessingService pdfProcessingService, IProgressService progressService, IUploadReliabilityService uploadReliabilityService, ILogger<PdfController> logger, IWebHostEnvironment environment)
+        public PdfController(
+            IPdfProcessingService pdfProcessingService,
+            IProgressService progressService,
+            IUploadReliabilityService uploadReliabilityService,
+            IJobHistoryService jobHistoryService,
+            ILogger<PdfController> logger,
+            JobFileStorage storage,
+            IServiceScopeFactory scopeFactory,
+            IJobVerificationStore verificationStore,
+            IOptions<VerificationOptions> verification)
         {
             _pdfProcessingService = pdfProcessingService;
             _progressService = progressService;
             _uploadReliabilityService = uploadReliabilityService;
+            _jobHistoryService = jobHistoryService;
             _logger = logger;
-            _environment = environment;
+            _storage = storage;
+            _scopeFactory = scopeFactory;
+            _verificationStore = verificationStore;
+            _verification = verification.Value;
+        }
+
+        /// <summary>
+        /// Resolves the request's check mode (default from config) and CSV path. The CSV path must resolve inside
+        /// CermRoot and end in .csv; otherwise an error message is returned (the caller answers 400).
+        /// </summary>
+        private string? ResolveVerification(PdfProcessingRequest request, out string? csvPath, out VerificationMode mode)
+        {
+            // Legacy Quick/Full (old browsers, old config) run as Rolls.
+            mode = VerificationModes.Normalize(request.VerificationMode ?? _verification.DefaultMode);
+            csvPath = null;
+            if (string.IsNullOrWhiteSpace(request.CsvPath)) return null;
+
+            csvPath = CermBrowser.ResolveCsvPath(_verification.CermRoot, request.CsvPath);
+            return csvPath == null ? "CSV path must be a .csv file inside the Cerm folder" : null;
         }
 
         /// <summary>
@@ -76,13 +111,22 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     });
                 }
 
-                _logger.LogInformation("Processing PDF: {FileName} ({SizeMB:F1}MB), Rotation: {Rotation}, Order: {Order}",
-                    request.PdfFile.FileName, fileLengthBytes / 1024.0 / 1024.0, request.RotationAngle, request.Order);
+                var csvError = ResolveVerification(request, out var csvPath, out var mode);
+                if (csvError != null)
+                {
+                    return BadRequest(new PdfProcessingResponse { Success = false, Message = csvError });
+                }
+
+                _logger.LogInformation("Processing PDF: {FileName} ({SizeMB:F1}MB), Rotation: {Rotation}, Order: {Order}, Verification: {Mode}",
+                    request.PdfFile.FileName, fileLengthBytes / 1024.0 / 1024.0, request.RotationAngle, request.Order, mode);
 
                 var result = await _pdfProcessingService.ProcessPdfAsync(
                     request.PdfFile,
                     request.RotationAngle,
-                    request.Order);
+                    request.Order,
+                    csvPath,
+                    mode,
+                    request.CsvSource);
 
                 if (result.Success)
                 {
@@ -127,11 +171,20 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     return BadRequest(new { success = false, message = "File must be a PDF" });
                 }
 
+                var csvError = ResolveVerification(request, out var csvPath, out var mode);
+                if (csvError != null)
+                {
+                    return BadRequest(new { success = false, message = csvError });
+                }
+
                 fingerprint = UploadFingerprint.From(
                     request.PdfFile.FileName,
                     request.PdfFile.Length,
                     request.RotationAngle,
-                    request.Order);
+                    request.Order,
+                    csvPath,
+                    mode,
+                    _verification.Policy);
 
                 var registration = _uploadReliabilityService.RegisterOrResolveJob(fingerprint.Value, () => _progressService.CreateJob());
 
@@ -150,13 +203,25 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
 
                 if (registration.State == JobRegistrationState.DuplicateCompleted && registration.CompletedResult != null)
                 {
+                    var cached = registration.CompletedResult;
+                    var stage = ProcessingStage.Completed;
+                    if (IsBlockedResult(cached))
+                    {
+                        // Never hand back a blocked result as complete; the lock and the report follow the stored
+                        // record (an override or confirmation made since then, which is never overwritten here).
+                        // A copy is returned so the cached result itself is never changed.
+                        bool locked;
+                        (cached, locked) = await FromStoreAsync(registration.JobId, cached);
+                        stage = locked ? ProcessingStage.VerificationFailed : ProcessingStage.Completed;
+                    }
+
                     return Ok(new
                     {
                         success = true,
                         jobId = registration.JobId,
                         duplicateOf = true,
-                        stage = ProcessingStage.Completed.ToString(),
-                        result = registration.CompletedResult
+                        stage = stage.ToString(),
+                        result = cached
                     });
                 }
 
@@ -164,14 +229,21 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 _logger.LogInformation("🚀 Starting PDF processing with progress tracking: {FileName} (Job: {JobId})",
                     request.PdfFile.FileName, jobId);
 
+                // Create job history record
+                await _jobHistoryService.CreateJobAsync(
+                    jobId,
+                    request.PdfFile.FileName,
+                    request.PdfFile.Length,
+                    request.RotationAngle,
+                    request.Order);
+
                 string sourceFilePath;
 
                 try
                 {
-                    var uploadsDir = Path.Combine(_environment.WebRootPath, "uploads");
-                    Directory.CreateDirectory(uploadsDir);
+                    var uploadsDir = _storage.EnsureCreated();
 
-                    sourceFilePath = Path.Combine(uploadsDir, $"{Guid.NewGuid()}_{request.PdfFile.FileName}");
+                    sourceFilePath = UploadPaths.ForUpload(uploadsDir, request.PdfFile.FileName);
                     using (var fileStream = new FileStream(sourceFilePath, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
                         await request.PdfFile.CopyToAsync(fileStream);
@@ -187,6 +259,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     return StatusCode(500, new { success = false, message = "Failed to save uploaded file" });
                 }
 
+                var csvSource = request.CsvSource;
                 var originalFileName = request.PdfFile.FileName;
                 var rotationAngle = request.RotationAngle;
                 var order = request.Order;
@@ -195,15 +268,39 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 {
                     try
                     {
-                        var result = await _pdfProcessingService.ProcessPdfWithProgressFromPath(
+                        // The request scope is gone by now: scoped services (DbContext) come from a fresh scope.
+                        using var scope = _scopeFactory.CreateScope();
+                        var processing = scope.ServiceProvider.GetRequiredService<IPdfProcessingService>();
+                        var result = await processing.ProcessPdfWithProgressFromPath(
                             sourceFilePath,
                             originalFileName,
                             rotationAngle,
                             order,
                             jobId,
-                            _progressService);
+                            _progressService,
+                            csvPath,
+                            mode,
+                            csvSource);
 
-                        _progressService.CompleteJob(jobId, result);
+                        if (!result.Success)
+                        {
+                            // The service already reported the failure; do not overwrite it with Completed or cache it.
+                            _progressService.FailJob(jobId, result.Message ?? "Processing failed");
+                            if (fingerprint.HasValue)
+                            {
+                                _uploadReliabilityService.MarkJobFailed(fingerprint.Value, jobId, result.Message);
+                            }
+                            return;
+                        }
+
+                        if (result.DownloadLocked)
+                        {
+                            _progressService.BlockJob(jobId, result);
+                        }
+                        else
+                        {
+                            _progressService.CompleteJob(jobId, result);
+                        }
                         if (fingerprint.HasValue)
                         {
                             _uploadReliabilityService.MarkJobCompleted(fingerprint.Value, jobId, result);
@@ -212,6 +309,8 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     catch (Exception ex)
                     {
                         _logger.LogError(ex, "Background processing failed for job {JobId}", jobId);
+                        // The service normally deletes the upload; if it never ran (e.g. scope resolution failed), do it here.
+                        DeleteUpload(sourceFilePath);
                         _progressService.FailJob(jobId, ex.Message);
                         if (fingerprint.HasValue)
                         {
@@ -232,6 +331,59 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 _logger.LogError(ex, "Error starting PDF processing with progress");
                 return StatusCode(500, new { success = false, message = "Failed to start processing" });
             }
+        }
+
+        private void DeleteUpload(string path)
+        {
+            try
+            {
+                if (System.IO.File.Exists(path))
+                {
+                    System.IO.File.Delete(path);
+                    _logger.LogInformation("🗑️ Deleted upload of failed job: {FileName}", Path.GetFileName(path));
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "⚠️ Failed to delete upload of failed job: {FilePath}", path);
+            }
+        }
+
+        private static bool IsBlockedResult(PdfProcessingResponse result) =>
+            result.DownloadLocked || result.Verification?.Outcome == VerificationOutcome.Blocked;
+
+        /// <summary>
+        /// For a job whose result was blocked: a copy of the cached result whose lock follows the stored record.
+        /// Locked unless the record is no longer locked (an override, or a fixed-barcode confirmation that released
+        /// it); no record or an unreadable store keeps it locked (fail closed). The copy carries the stored report,
+        /// which is newer than the cached one after a confirmation; when the report alone cannot be read, the cached
+        /// one is kept (the lock still follows the record).
+        /// </summary>
+        private async Task<(PdfProcessingResponse Result, bool Locked)> FromStoreAsync(string jobId, PdfProcessingResponse cached)
+        {
+            JobVerificationEntity? stored;
+            try
+            {
+                stored = await _verificationStore.GetByJobAsync(jobId);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Could not read verification record for job {JobId}; keeping it locked", jobId);
+                return (cached.WithLock(true), true);
+            }
+            if (stored is null) return (cached.WithLock(true), true);
+
+            var locked = IsLocked(stored);
+            var result = cached.WithLock(locked);
+            try
+            {
+                result.Verification = JobVerificationStore.ReadReport(stored);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Stored verification report of job {JobId} cannot be read; showing the cached one", jobId);
+            }
+            return (result, locked);
         }
 
         [HttpGet("progress/{jobId}")]
@@ -266,7 +418,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                     await Response.Body.FlushAsync(cancellationToken);
 
                     // Check if processing is complete
-                    if (progress.Stage == "Completed" || progress.Stage == "Failed")
+                    if (Enum.TryParse<ProcessingStage>(progress.Stage, out var stage) && ProgressService.IsFinal(stage))
                     {
                         break;
                     }
@@ -290,7 +442,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
         /// <param name="jobId">Job ID</param>
         /// <returns>Job status</returns>
         [HttpGet("status/{jobId}")]
-        public ActionResult<object> GetJobStatus(string jobId)
+        public async Task<ActionResult<object>> GetJobStatus(string jobId)
         {
             var job = _progressService.GetJobStatus(jobId);
             if (job == null)
@@ -298,96 +450,106 @@ namespace ConsoleApp1_vdp_sheetbuilder.Controllers
                 return NotFound(new { success = false, message = "Job not found" });
             }
 
+            // A blocked result's lock state and report come from the store (an override or a fixed-barcode
+            // confirmation changes them), never from the cache.
+            var result = job.Result;
+            var stage = job.Stage;
+            if (result != null && IsBlockedResult(result))
+            {
+                bool locked;
+                (result, locked) = await FromStoreAsync(jobId, result);
+                if (!locked && stage == ProcessingStage.VerificationFailed) stage = ProcessingStage.Completed;
+            }
+
             return Ok(new
             {
                 success = true,
                 jobId = job.JobId,
-                stage = job.Stage.ToString(),
+                stage = stage.ToString(),
                 startTime = job.StartTime,
                 endTime = job.EndTime,
                 progress = job.Progress,
-                result = job.Result,
+                result,
                 error = job.ErrorMessage
             });
         }
 
         /// <summary>
-        /// Download processed PDF and optionally delete after download
+        /// Download a job's output: the only download route (the former name-based /download/{filename} route
+        /// is gone; it could serve an output mid-verification). Clean names repeat across jobs (same input,
+        /// rotation and order), so the lock and the file are both resolved per job.
+        /// 423 while verification blocks the job (until an override), 503 when the lock cannot be checked.
         /// </summary>
-        /// <param name="filename">Name of the file to download</param>
-        /// <param name="deleteAfterDownload">Whether to delete the file after download</param>
-        /// <returns>File download or error</returns>
-        [HttpGet("download/{filename}")]
-        public ActionResult DownloadFile(string filename, [FromQuery] bool deleteAfterDownload = false)
+        [HttpGet("jobs/{jobId}/download")]
+        public async Task<ActionResult> DownloadJob(string jobId)
         {
+            JobVerificationEntity? record;
             try
             {
-                var uploadsDir = Path.Combine(_environment.WebRootPath, "uploads");
-                var filePath = ResolveFilePath(uploadsDir, filename);
-
-                if (filePath is null)
-                {
-                    return NotFound(new { success = false, message = "File not found or may have already been downloaded" });
-                }
-
-                filename = Path.GetFileName(filePath);
-
-                var contentType = "application/pdf";
-                var cleanFilename = GetCleanFilename(filename);
-
-                if (deleteAfterDownload)
-                {
-                    // Delete after response completes to keep storage tidy while still streaming
-                    HttpContext.Response.OnCompleted(() =>
-                    {
-                        try
-                        {
-                            System.IO.File.Delete(filePath);
-                            _logger.LogInformation("File deleted after download: {Filename}", filename);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogWarning(ex, "Failed to delete file after download: {Filename}", filename);
-                        }
-                        return Task.CompletedTask;
-                    });
-                }
-
-                return PhysicalFile(filePath, contentType, cleanFilename, enableRangeProcessing: true);
+                record = await _verificationStore.GetByJobAsync(jobId);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error downloading file: {Filename}", filename);
-                return StatusCode(500, new { success = false, message = "Error downloading file" });
+                _logger.LogError(ex, "Could not read verification record for job {JobId}; download refused", jobId);
+                return StoreUnavailable();
             }
+
+            if (record != null && IsLocked(record))
+            {
+                return Locked(record);
+            }
+
+            var storedName = record?.OutputFileName;
+            if (storedName == null)
+            {
+                // No record: storing a non-blocked result failed (a blocked one that cannot be stored fails the job
+                // and deletes its output). The in-memory result still names the file, if it was not blocked.
+                var result = _progressService.GetJobStatus(jobId)?.Result;
+                if (result is { Success: true } && !IsBlockedResult(result))
+                {
+                    storedName = result.StoredFileName;
+                }
+            }
+
+            var filePath = string.IsNullOrEmpty(storedName) ? null : _storage.PathOf(storedName);
+            if (filePath == null || !System.IO.File.Exists(filePath))
+            {
+                return NotFound(new { success = false, message = "File not found or no longer available" });
+            }
+
+            return PhysicalFile(filePath, "application/pdf", GetCleanFilename(Path.GetFileName(filePath)), enableRangeProcessing: true);
         }
 
-        private static string? ResolveFilePath(string uploadsDir, string requestedFilename)
+        private static bool IsLocked(JobVerificationEntity record) =>
+            record.Outcome == nameof(VerificationOutcome.Blocked) && record.OverrideAt == null;
+
+        private ObjectResult Locked(JobVerificationEntity record) =>
+            StatusCode(StatusCodes.Status423Locked, new { success = false, locked = true, headline = HeadlineOf(record) });
+
+        private ObjectResult StoreUnavailable() =>
+            StatusCode(StatusCodes.Status503ServiceUnavailable, new
+            {
+                success = false,
+                message = "Verification records cannot be read right now; the download stays locked. Try again later."
+            });
+
+        private static string HeadlineOf(JobVerificationEntity record)
         {
-            if (string.IsNullOrWhiteSpace(requestedFilename))
+            try
             {
-                return null;
+                using var doc = JsonDocument.Parse(record.ReportJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object
+                    && doc.RootElement.TryGetProperty("headline", out var headline)
+                    && headline.ValueKind == JsonValueKind.String)
+                {
+                    return headline.GetString()!;
+                }
             }
-
-            if (!Directory.Exists(uploadsDir))
+            catch (JsonException)
             {
-                return null;
+                // fall through to the generic headline
             }
-
-            var safeFilename = Path.GetFileName(requestedFilename);
-            var directPath = Path.Combine(uploadsDir, safeFilename);
-
-            if (System.IO.File.Exists(directPath))
-            {
-                return directPath;
-            }
-
-            var searchPattern = $"*_{safeFilename}";
-            var matchingFile = Directory.EnumerateFiles(uploadsDir, searchPattern, SearchOption.TopDirectoryOnly)
-                .OrderByDescending(path => System.IO.File.GetLastWriteTimeUtc(path))
-                .FirstOrDefault();
-
-            return matchingFile;
+            return "Verification blocked this job";
         }
 
         private string GetCleanFilename(string guidFilename)

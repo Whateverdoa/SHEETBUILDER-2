@@ -7,21 +7,42 @@ import type {
   ProcessingProgressEvent,
   JobStatusResponse,
   StartProcessingResponse,
+  CsvLookupResult,
+  CermEntry,
+  OverrideVerificationResponse,
+  ConfirmFixedResponse,
 } from '../types'
+
+/**
+ * One bar for the whole job: the upload fills the first part, the server's
+ * imposition progress the rest, so the bar never jumps back.
+ */
+export const UPLOAD_SHARE = 40
+
+export function overallPercent(phase: 'upload' | 'processing', percent: number): number {
+  const p = Math.max(0, Math.min(100, percent))
+  return phase === 'upload'
+    ? Math.round((p * UPLOAD_SHARE) / 100)
+    : Math.round(UPLOAD_SHARE + (p * (100 - UPLOAD_SHARE)) / 100)
+}
 
 export class ApiError extends Error {
   public status?: number
   public response?: Response
-  
+  /** The parsed JSON error body, when the server sent one (e.g. a 409's machine-readable `code`). */
+  public body?: unknown
+
   constructor(
     message: string,
     status?: number,
-    response?: Response
+    response?: Response,
+    body?: unknown
   ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.response = response
+    this.body = body
   }
 }
 
@@ -45,9 +66,15 @@ interface PersistedJob {
 
 type ProgressHandler = (progress: UploadProgress | ChunkProgress) => void
 
-type ErrorResponseBody = { message?: string; title?: string }
+type ErrorResponseBody = { message?: string; title?: string; code?: string }
 
 const ONE_HOUR_MS = 60 * 60 * 1000
+
+/**
+ * Stages after which a job will not change any more. VerificationFailed means the sheets were made but the
+ * CSV check blocked the download; the job's result (with downloadLocked) is still returned to the caller.
+ */
+const RESULT_STAGES = new Set(['Completed', 'VerificationFailed'])
 
 export class ApiClient {
   private baseUrl: string
@@ -62,15 +89,16 @@ export class ApiClient {
   private async handleResponse<T>(response: Response): Promise<T> {
     if (!response.ok) {
       let errorMessage = `HTTP error! status: ${response.status}`
+      let errorBody: ErrorResponseBody | undefined
 
       try {
-        const errorData = await response.json() as ErrorResponseBody
-        errorMessage = errorData.message || errorData.title || errorMessage
+        errorBody = await response.json() as ErrorResponseBody
+        errorMessage = errorBody.message || errorBody.title || errorMessage
       } catch {
         errorMessage = response.statusText || errorMessage
       }
 
-      throw new ApiError(errorMessage, response.status, response)
+      throw new ApiError(errorMessage, response.status, response, errorBody)
     }
 
     const contentType = response.headers.get('content-type')
@@ -163,6 +191,41 @@ export class ApiClient {
     return this.get<HealthResponse>('/api/pdf/health')
   }
 
+  /** Finds the CSV a VDP file was made from, by its file name. Can take ~20 s when the Cerm index is cold. */
+  async locateCsv(fileName: string): Promise<CsvLookupResult> {
+    return this.get<CsvLookupResult>(`/api/verification/locate?fileName=${encodeURIComponent(fileName)}`)
+  }
+
+  /** Lists folders and CSV files in a folder relative to the Cerm root ('' = root). */
+  async browseCerm(path: string): Promise<CermEntry[]> {
+    return this.get<CermEntry[]>(`/api/verification/browse?path=${encodeURIComponent(path)}`)
+  }
+
+  /** Unlocks the download of a blocked job; the backend requires a reason of at least 10 trimmed characters. */
+  async overrideVerification(jobId: string, reason: string): Promise<OverrideVerificationResponse> {
+    return this.post<OverrideVerificationResponse>(
+      `/api/verification/${encodeURIComponent(jobId)}/override`,
+      { reason }
+    )
+  }
+
+  /**
+   * The job's current result from the server: after an override or a fixed-barcode confirmation it carries the
+   * stored report and lock state. Null when the job has no result (yet).
+   */
+  async getJobResult(jobId: string): Promise<PdfProcessingResponse | null> {
+    const status = await this.getJobStatus(jobId)
+    return status.result ?? null
+  }
+
+  /** Confirms the extra barcodes of a blocked job as fixed artwork (name >= 2, reason >= 10 trimmed characters). */
+  async confirmFixedBarcodes(jobId: string, name: string, reason: string): Promise<ConfirmFixedResponse> {
+    return this.post<ConfirmFixedResponse>(
+      `/api/verification/${encodeURIComponent(jobId)}/confirm-fixed`,
+      { name, reason }
+    )
+  }
+
   async processPdf(
     request: PdfProcessingRequest,
     onUploadProgress?: ProgressHandler
@@ -173,7 +236,9 @@ export class ApiClient {
       return this.activeJobPromises.get(fingerprint)!
     }
 
+    const startedAt = performance.now()
     const jobPromise = this.executeProcessPdf(request, fingerprint, onUploadProgress)
+      .then((result) => ({ ...result, totalTimeMs: Math.round(performance.now() - startedAt) }))
       .finally(() => {
         this.activeJobPromises.delete(fingerprint)
       })
@@ -196,6 +261,15 @@ export class ApiClient {
     formData.append('pdfFile', request.pdfFile)
     formData.append('rotationAngle', request.rotationAngle.toString())
     formData.append('order', request.order)
+    if (request.csvPath) {
+      formData.append('csvPath', request.csvPath)
+      if (request.csvSource) {
+        formData.append('csvSource', request.csvSource)
+      }
+    }
+    if (request.verificationMode) {
+      formData.append('verificationMode', request.verificationMode)
+    }
 
     onUploadProgress?.({
       loaded: 0,
@@ -240,7 +314,7 @@ export class ApiClient {
       onUploadProgress?.({
         loaded: 0,
         total: request.pdfFile.size,
-        percentage: 0,
+        percentage: UPLOAD_SHARE,
         stage: 'processing',
         stageLabel: 'Reattaching to existing job...',
       })
@@ -248,7 +322,7 @@ export class ApiClient {
       onUploadProgress?.({
         loaded: request.pdfFile.size,
         total: request.pdfFile.size,
-        percentage: 10,
+        percentage: UPLOAD_SHARE,
         stage: 'processing',
         stageLabel: 'Processing started...',
       })
@@ -293,7 +367,7 @@ export class ApiClient {
           onUploadProgress({
             loaded: event.loaded,
             total: event.total,
-            percentage: Math.round((event.loaded / event.total) * 100),
+            percentage: overallPercent('upload', (event.loaded / event.total) * 100),
             currentChunk: 1,
             totalChunks: 1,
             stage: 'uploading',
@@ -385,7 +459,7 @@ export class ApiClient {
             onProgress?.(this.toUploadProgress(status.progress))
           }
 
-          if (status.stage === 'Completed' && status.result) {
+          if (RESULT_STAGES.has(status.stage) && status.result) {
             finalizeSuccess(status.result)
             return
           }
@@ -415,7 +489,7 @@ export class ApiClient {
               const payload = JSON.parse(event.data) as ProcessingProgressEvent
               onProgress?.(this.toUploadProgress(payload))
 
-              if (payload.stage === 'Completed') {
+              if (RESULT_STAGES.has(payload.stage)) {
                 const status = await this.getJobStatus(jobId)
                 if (status.result) {
                   finalizeSuccess(status.result)
@@ -470,7 +544,7 @@ export class ApiClient {
     onUploadProgress?.({
       loaded: 0,
       total: request.pdfFile.size,
-      percentage: 0,
+      percentage: UPLOAD_SHARE,
       stage: 'processing',
       stageLabel: 'Reattaching to existing job...',
     })
@@ -483,7 +557,7 @@ export class ApiClient {
         throw new ApiError(status.error ?? 'Processing failed')
       }
 
-      if (status.stage === 'Completed' && status.result) {
+      if (RESULT_STAGES.has(status.stage) && status.result) {
         this.setPersistedJob(fingerprint, {
           jobId: persisted.jobId,
           status: 'completed',
@@ -549,6 +623,9 @@ export class ApiClient {
       (request.pdfFile.lastModified ?? 0).toString(),
       request.rotationAngle.toString(),
       request.order,
+      request.verificationMode ?? '',
+      request.csvPath ?? '',
+      request.csvSource ?? '',
     ]
 
     return parts.join('|')
@@ -618,7 +695,7 @@ export class ApiClient {
   }
 
   private toUploadProgress(progress: ProcessingProgressEvent): UploadProgress {
-    const percentage = Math.max(0, Math.min(100, Math.round(progress.percentageComplete)))
+    const percentage = overallPercent('processing', progress.percentageComplete)
     const stage = this.mapStage(progress.stage)
     const stageLabel = this.describeStage(progress)
 
@@ -642,6 +719,10 @@ export class ApiClient {
         return 'processing'
       case 'Finalizing':
         return 'finalizing'
+      case 'Verifying':
+        return 'verifying'
+      case 'VerificationFailed':
+        return 'blocked'
       case 'Completed':
         return 'completed'
       case 'Failed':
@@ -668,6 +749,10 @@ export class ApiClient {
         return 'Optimizing output...'
       case 'Finalizing':
         return 'Finalizing output...'
+      case 'Verifying':
+        return 'Checking barcodes against CSV...'
+      case 'VerificationFailed':
+        return 'Blocked by CSV check'
       case 'Completed':
         return 'Processing complete'
       case 'Failed':

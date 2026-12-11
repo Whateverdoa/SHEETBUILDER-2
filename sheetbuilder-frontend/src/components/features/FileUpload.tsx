@@ -1,4 +1,4 @@
-import { useCallback } from 'react'
+import { useCallback, type ReactNode } from 'react'
 import { useDropzone } from 'react-dropzone'
 import { Upload, File, X, AlertCircle } from 'lucide-react'
 import { Card, Button, Progress } from '../ui'
@@ -14,6 +14,8 @@ interface FileUploadProps {
   disabled?: boolean
   className?: string
   currentlyProcessing?: number
+  /** Extra per-file content shown under the file row (e.g. its CSV). */
+  renderFileDetails?: (file: File, index: number) => ReactNode
 }
 
 export function FileUpload({
@@ -26,6 +28,7 @@ export function FileUpload({
   disabled = false,
   className,
   currentlyProcessing = -1,
+  renderFileDetails,
 }: FileUploadProps) {
   const onDrop = useCallback(
     (acceptedFiles: File[]) => {
@@ -170,6 +173,8 @@ export function FileUpload({
                     )}
                   </div>
                 </div>
+
+                {renderFileDetails?.(file, index)}
                 
                 {uploading && currentlyProcessing === index && (
                   <div className="mt-2">

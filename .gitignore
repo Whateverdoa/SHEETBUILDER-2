@@ -20,3 +20,9 @@ sheetbuilder-frontend/node_modules/
 sheetbuilder-frontend/dist/
 sheetbuilder-frontend/.vite/
 sheetbuilder-frontend/.eslintcache
+
+# Runtime data (job-history database, generated daily reports)
+ConsoleApp1_vdp_sheetbuilder/**/Data/*.db
+ConsoleApp1_vdp_sheetbuilder/**/Data/*.db-*
+ConsoleApp1_vdp_sheetbuilder/**/Data/files/
+ConsoleApp1_vdp_sheetbuilder/**/wwwroot/Reports/

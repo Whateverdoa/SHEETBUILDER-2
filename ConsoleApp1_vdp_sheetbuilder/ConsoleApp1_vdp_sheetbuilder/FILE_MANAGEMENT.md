@@ -5,9 +5,10 @@ This document explains how processed PDF files are handled and the available opt
 ## Current Behavior
 
 ### Default File Storage
-- **Location**: `wwwroot/uploads/` directory
+- **Location**: `<ContentRoot>/Data/files/` (not under `wwwroot`, so never served as static files)
 - **Naming**: Files get a GUID prefix to avoid conflicts: `{GUID}_{originalname}_A90_REV.pdf`
-- **Access**: Files are accessible via static file serving at `/uploads/{filename}`
+- **Access**: Only through the download API, which enforces the CSV verification lock
+  (`/uploads/...` always answers 404, also for leftovers from the old `wwwroot/uploads` folder)
 
 ### File Lifecycle
 1. **Input files**: Uploaded temporarily, then **deleted** after processing
@@ -20,7 +21,7 @@ This document explains how processed PDF files are handled and the available opt
 ```json
 {
   "FileStorage": {
-    "Directory": "uploads",
+    "Directory": "Data/files",
     "AutoDeleteAfterDownload": false,
     "MaxStorageAgeDays": 7
   }
@@ -36,15 +37,13 @@ FileStorage__MaxStorageAgeDays=3
 
 ## Download Options
 
-### Option 1: Direct Static File Access (Current Default)
-- **URL**: `/uploads/{filename}`
-- **Behavior**: Files remain after download
-- **Use Case**: When users need to download files multiple times
+### Option 1: Per-job download (the `downloadUrl` in every result)
+- **URL**: `/api/pdf/jobs/{jobId}/download`
+- **Behavior**: Serves exactly that job's output. `423 Locked` while CSV verification blocks the job
+  (until an operator override), `503` when the verification records cannot be read.
 
-### Option 2: Download with Optional Auto-Delete
-- **URL**: `/api/pdf/download/{filename}?deleteAfterDownload=true`
-- **Behavior**: File is deleted after successful download
-- **Use Case**: One-time downloads to save storage space
+The former name-based route `/api/pdf/download/{filename}` was removed: it could serve an output while
+verification was still running. `AutoDeleteAfterDownload` is currently not used.
 
 ## Storage Directory Options
 
@@ -59,16 +58,14 @@ You can change where files are stored by modifying the configuration:
   }
 }
 ```
-Files will be stored in `wwwroot/processed-files/`
-
-**Example 2: Absolute path (outside wwwroot)**
-For security or performance reasons, you might want to store files outside the web-accessible directory. This would require additional code changes to serve files through the download endpoint instead of static file serving.
+Files will be stored in `<ContentRoot>/processed-files/`. An absolute path is used as is.
+A directory inside `wwwroot` is refused at startup (files there would bypass the download lock).
 
 ## Automatic Cleanup
 
 The system includes a background service that automatically cleans up old files:
 
-- **Frequency**: Runs every 6 hours
+- **Frequency**: Runs every 6 hours (also ages out leftovers in the old `wwwroot/uploads` folder)
 - **Criteria**: Files older than `MaxStorageAgeDays` (default: 7 days)
 - **Logging**: Reports cleanup activity with file counts and freed space
 
@@ -80,14 +77,13 @@ POST /api/pdf/process
 POST /api/pdf/process-with-progress
 ```
 
-### Download with auto-delete option
+### Download a job's output
 ```http
-GET /api/pdf/download/{filename}?deleteAfterDownload=true
+GET /api/pdf/jobs/{jobId}/download
 ```
 
 ### Check file status
 Files are accessible until:
-- Manually deleted via the download endpoint
 - Automatically cleaned up by the background service
 - Manually removed from the file system
 
@@ -98,13 +94,11 @@ Files are accessible until:
 - Set `MaxStorageAgeDays=1` for quick cleanup
 
 ### For Production
-- Set `AutoDeleteAfterDownload=true` if downloads are one-time only
 - Configure appropriate `MaxStorageAgeDays` based on your use case
 - Monitor disk space usage
 - Consider implementing additional security measures for file access
 
 ### For High-Volume Environments
-- Use the auto-delete download endpoint
 - Set shorter `MaxStorageAgeDays`
 - Consider implementing file compression
 - Monitor the cleanup service logs for performance
@@ -112,7 +106,6 @@ Files are accessible until:
 ## Security Considerations
 
 - Files are stored with GUID prefixes making them hard to guess
-- Static file serving exposes files directly via URL
 - Consider implementing authentication for sensitive files
 - The download endpoint provides more control over file access
 
@@ -124,7 +117,7 @@ Files are accessible until:
 - Ensure the application has write permissions to the storage directory
 
 ### Download Endpoint Returns 404
-- Verify the filename includes the GUID prefix
+- Verify the job id (the `downloadUrl` from the job result)
 - Check if the file was already deleted by auto-cleanup
 - Ensure the file exists in the configured storage directory
 

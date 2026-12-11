@@ -35,7 +35,10 @@ namespace ConsoleApp1_vdp_sheetbuilder.Models
         OptimizingOutput,
         Finalizing,
         Completed,
-        Failed
+        Failed,
+        Verifying,
+        /// <summary>Sheets were produced but the CSV check blocked the job; the download is locked.</summary>
+        VerificationFailed
     }
 
     public class JobStatus

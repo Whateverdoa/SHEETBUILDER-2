@@ -53,7 +53,7 @@ npm run build
 All commands must exit cleanly; the frontend build now enforces strict TypeScript checks.
 
 ## Production build & deployment
-- **API**: publish with `dotnet publish -c Release`, or build the container image using the provided `Dockerfile`/`docker-compose.yml`. Mount `wwwroot/uploads` to persistent storage in production.
+- **API**: publish with `dotnet publish -c Release`, or build the container image using the provided `Dockerfile`/`docker-compose.yml`. Mount the job file folder (`FileStorage:Directory`, default `Data/files`, outside `wwwroot`) to persistent storage in production. Files are only served through `/api/pdf/jobs/{jobId}/download`; see the deploy notes in `ConsoleApp1_vdp_sheetbuilder/ConsoleApp1_vdp_sheetbuilder/README.md`.
 - **Frontend**: generate static assets with `npm run build`. Serve the `dist/` folder via a CDN or behind the API (e.g., Nginx, Azure Static Web Apps).
 - **Environment variables**:
   - `ASPNETCORE_ENVIRONMENT` (`Production`, `Staging`, etc.)

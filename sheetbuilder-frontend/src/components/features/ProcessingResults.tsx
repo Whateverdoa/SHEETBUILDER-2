@@ -1,7 +1,9 @@
-import { Download, CheckCircle, Clock, FileText, ArrowRight } from 'lucide-react'
+import { useState } from 'react'
+import { Download, CheckCircle, Clock, FileText, ArrowRight, ShieldAlert } from 'lucide-react'
 import { Card, CardContent, Button } from '../ui'
-import type { PdfProcessingResponse } from '../../types'
-import { formatDuration, formatRelativeTime } from '../../utils'
+import { FixedBarcodeConfirmForm, OverrideForm, VerificationPanel } from './VerificationPanel'
+import type { ConfirmFixedResponse, PdfProcessingResponse } from '../../types'
+import { formatDuration, formatMs, formatRelativeTime } from '../../utils'
 import { useDownloadFile } from '../../services'
 import toast from 'react-hot-toast'
 
@@ -17,11 +19,18 @@ interface ResultCardProps {
 
 function ResultCard({ result, timestamp }: ResultCardProps) {
   const { mutate: downloadFile, isPending: isDownloading } = useDownloadFile()
+  // Set once the operator overrides a blocked job; the backend then hands out the job's download URL.
+  const [unlockedUrl, setUnlockedUrl] = useState<string | null>(null)
+  // The report returned by a fixed-barcode confirmation replaces the one the job finished with.
+  const [report, setReport] = useState(result.verification)
+  const locked = result.downloadLocked === true && !unlockedUrl
+  const downloadUrl = unlockedUrl ?? result.downloadUrl ?? null
+  const blocked = result.success && locked
 
-  const handleDownload = () => {
-    if (result.downloadUrl && result.outputFileName) {
+  const startDownload = (url: string | null) => {
+    if (url && result.outputFileName) {
       downloadFile(
-        { downloadUrl: result.downloadUrl, fileName: result.outputFileName },
+        { downloadUrl: url, fileName: result.outputFileName },
         {
           onSuccess: () => {
             toast.success('Download started!')
@@ -34,6 +43,36 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
     }
   }
 
+  const handleDownload = () => startDownload(locked ? null : downloadUrl)
+
+  const unconfirmedFixed = (report?.fixedBarcodes ?? []).filter(f => !f.confirmedBy)
+  const hasUnconfirmedFixed = unconfirmedFixed.length > 0
+
+  const handleConfirmed = (confirmed: ConfirmFixedResponse) => {
+    if (confirmed.verification) setReport(confirmed.verification)
+    if (!confirmed.released) return
+    const url = confirmed.downloadUrl ?? result.downloadUrl ?? `/api/pdf/jobs/${result.jobId}/download`
+    setUnlockedUrl(url)
+    toast.success('Fixed barcode confirmed: download unlocked')
+    startDownload(url)
+  }
+
+  // The job changed elsewhere (released, overridden or confirmed): take the server's current report and lock.
+  const handleRefreshed = (current: PdfProcessingResponse) => {
+    if (current.verification) setReport(current.verification)
+    if (current.downloadLocked !== false) return
+    const url = current.downloadUrl ?? result.downloadUrl ?? `/api/pdf/jobs/${result.jobId}/download`
+    setUnlockedUrl(url)
+    toast.success('Download unlocked')
+    startDownload(url)
+  }
+
+  const handleOverridden = (url: string) => {
+    setUnlockedUrl(url)
+    toast.success('Override saved: download unlocked')
+    startDownload(url)
+  }
+
   return (
     <Card className="hover:shadow-lg transition-all duration-200">
       <CardContent className="p-6">
@@ -41,11 +80,13 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
           <div className="flex items-start space-x-4 flex-1">
             {/* Status Icon */}
             <div className={`w-10 h-10 rounded-full flex items-center justify-center ${
-              result.success 
+              result.success && !blocked
                 ? 'bg-green-100 dark:bg-green-900/30' 
                 : 'bg-red-100 dark:bg-red-900/30'
             }`}>
-              {result.success ? (
+              {blocked ? (
+                <ShieldAlert className="w-5 h-5 text-red-600" />
+              ) : result.success ? (
                 <CheckCircle className="w-5 h-5 text-green-600" />
               ) : (
                 <Clock className="w-5 h-5 text-red-600" />
@@ -81,11 +122,32 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
                       <span>Output:</span>
                       <span className="font-medium">{result.outputPages} sheets</span>
                     </div>
-                    <div className="flex items-center space-x-1">
+                    <div
+                      className="flex items-center space-x-1"
+                      title="Total: upload, imposition and check, as you waited for it. Imposition: the sheet building alone."
+                    >
                       <Clock className="w-3 h-3" />
-                      <span>{formatDuration(result.processingTime)}</span>
+                      {result.totalTimeMs != null ? (
+                        <span>
+                          {formatMs(result.totalTimeMs)}
+                          <span className="text-slate-400"> (imposition {formatDuration(result.processingTime)})</span>
+                        </span>
+                      ) : (
+                        <span>imposition {formatDuration(result.processingTime)}</span>
+                      )}
                     </div>
                   </div>
+
+                  <VerificationPanel verification={report} />
+                  {blocked && hasUnconfirmedFixed && (
+                    <FixedBarcodeConfirmForm
+                      jobId={result.jobId}
+                      barcodes={unconfirmedFixed}
+                      onConfirmed={handleConfirmed}
+                      onRefreshed={handleRefreshed}
+                    />
+                  )}
+                  {blocked && <OverrideForm jobId={result.jobId} onOverridden={handleOverridden} />}
                 </div>
               ) : (
                 <p className="text-sm text-red-700 dark:text-red-400">
@@ -96,12 +158,14 @@ function ResultCard({ result, timestamp }: ResultCardProps) {
           </div>
 
           {/* Download Button */}
-          {result.success && result.downloadUrl && (
+          {result.success && (
             <Button
               variant="secondary"
               size="sm"
               onClick={handleDownload}
               loading={isDownloading}
+              disabled={locked || !downloadUrl}
+              title={locked ? 'Locked: the CSV check blocked this job' : undefined}
               className="ml-4 flex-shrink-0"
             >
               <Download className="w-4 h-4" />
@@ -145,7 +209,8 @@ export function ProcessingResults({ results, className }: ProcessingResultsProps
       <div className="space-y-4">
         {results.map((result, index) => (
           <ResultCard
-            key={index}
+            // New results are prepended, so count from the end to keep each card's (override) state attached.
+            key={`${result.jobId ?? 'result'}-${results.length - index}`}
             result={result}
             timestamp={new Date(Date.now() - index * 60000)} // Mock timestamps
           />

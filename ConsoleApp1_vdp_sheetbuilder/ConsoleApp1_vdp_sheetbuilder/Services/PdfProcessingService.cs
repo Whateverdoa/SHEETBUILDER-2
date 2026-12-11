@@ -1,246 +1,169 @@
 using System.Diagnostics;
-using System.Linq;
-using System.Net;
-using iText.Kernel.Pdf;
-using iText.Kernel.Geom;
-using iText.Kernel.Pdf.Canvas;
-using iText.Kernel.Pdf.Xobject;
-using iText.IO.Source;
 using ConsoleApp1_vdp_sheetbuilder.Models;
-using System.Collections.Concurrent;
+using ConsoleApp1_vdp_sheetbuilder.Services.Imposition;
+using ConsoleApp1_vdp_sheetbuilder.Services.Verification;
+using Microsoft.Extensions.Options;
 
 namespace ConsoleApp1_vdp_sheetbuilder.Services
 {
     public interface IPdfProcessingService
     {
-        Task<PdfProcessingResponse> ProcessPdfAsync(IFormFile pdfFile, int rotationAngle, string order);
-        Task<PdfProcessingResponse> ProcessPdfWithProgress(IFormFile pdfFile, int rotationAngle, string order, string jobId, IProgressService progressService);
-        Task<PdfProcessingResponse> ProcessPdfWithProgressFromPath(string sourceFilePath, string originalFileName, int rotationAngle, string order, string jobId, IProgressService progressService);
+        // csvSource: who chose csvPath ("lookup" or "operator", see Shadow.CsvSources); only Shadow uses it.
+        Task<PdfProcessingResponse> ProcessPdfAsync(IFormFile pdfFile, int rotationAngle, string order,
+            string? csvPath, VerificationMode mode, string? csvSource = null);
+        Task<PdfProcessingResponse> ProcessPdfWithProgress(IFormFile pdfFile, int rotationAngle, string order, string jobId,
+            IProgressService progressService, string? csvPath, VerificationMode mode, string? csvSource = null);
+        Task<PdfProcessingResponse> ProcessPdfWithProgressFromPath(string sourceFilePath, string originalFileName, int rotationAngle,
+            string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode,
+            string? csvSource = null);
     }
 
+    /// <summary>
+    /// Orchestrates a SheetBuilder job: file handling, progress, and response. The layout comes from
+    /// <see cref="ImpositionPlanner"/>; the PDF work is done by the configured <see cref="IImpositionEngine"/>.
+    /// After imposition the uploaded PDF is verified against its CSV (when one is given and the mode is not Off)
+    /// and the result is stored; a Blocked outcome sets <see cref="PdfProcessingResponse.DownloadLocked"/>.
+    /// <paramref name="csvPath"/> arguments are expected to be resolved and confined to CermRoot by the caller.
+    /// </summary>
     public class PdfProcessingService : IPdfProcessingService
     {
-        private readonly IWebHostEnvironment _environment;
+        private readonly JobFileStorage _storage;
+        private readonly IImpositionEngine _engine;
         private readonly ILogger<PdfProcessingService> _logger;
+        private readonly IPageInspectorFactory _inspectors;
+        private readonly IJobVerificationStore _verificationStore;
+        private readonly VerificationOptions _verification;
+        private readonly Shadow.ShadowSpool? _shadow;
 
-        // Floating-point tolerance for precision errors (~0.0035mm tolerance)
-        private const double EPSILON = 0.01;
-
-        // Pre-calculated rotation matrices for performance optimization
-        private static readonly ConcurrentDictionary<int, (float cos, float sin)> _rotationCache = new();
-
-        // Performance tracking for large files
-        private struct PageDimensions
+        public PdfProcessingService(JobFileStorage storage, IImpositionEngine engine, ILogger<PdfProcessingService> logger,
+            IPageInspectorFactory inspectors, IJobVerificationStore verificationStore, IOptions<VerificationOptions> verification,
+            Shadow.ShadowSpool? shadow = null)
         {
-            public float Width { get; init; }
-            public float Height { get; init; }
-        }
-
-        public PdfProcessingService(IWebHostEnvironment environment, ILogger<PdfProcessingService> logger)
-        {
-            _environment = environment;
+            _shadow = shadow;
+            _storage = storage;
+            _engine = engine;
             _logger = logger;
+            _inspectors = inspectors;
+            _verificationStore = verificationStore;
+            _verification = verification.Value;
         }
 
-        public async Task<PdfProcessingResponse> ProcessPdfAsync(IFormFile pdfFile, int rotationAngle, string order)
+        public async Task<PdfProcessingResponse> ProcessPdfAsync(IFormFile pdfFile, int rotationAngle, string order,
+            string? csvPath, VerificationMode mode, string? csvSource = null)
+        {
+            var sourceFilePath = await SaveUploadAsync(pdfFile);
+            var jobId = Guid.NewGuid().ToString("N")[..12];
+            return await ImposeAsync(sourceFilePath, pdfFile.FileName, rotationAngle, order, jobId, progress: null,
+                csvPath, mode, "PDF processed and optimized successfully!", csvSource);
+        }
+
+        public async Task<PdfProcessingResponse> ProcessPdfWithProgress(IFormFile pdfFile, int rotationAngle, string order, string jobId,
+            IProgressService progressService, string? csvPath, VerificationMode mode, string? csvSource = null)
+        {
+            var sourceFilePath = await SaveUploadAsync(pdfFile);
+            return await ImposeAsync(sourceFilePath, pdfFile.FileName, rotationAngle, order, jobId, new JobProgress(progressService, jobId),
+                csvPath, mode, "PDF processed and optimized successfully with real-time progress!", csvSource);
+        }
+
+        public Task<PdfProcessingResponse> ProcessPdfWithProgressFromPath(string sourceFilePath, string originalFileName, int rotationAngle,
+            string order, string jobId, IProgressService progressService, string? csvPath, VerificationMode mode,
+            string? csvSource = null)
+        {
+            return ImposeAsync(sourceFilePath, originalFileName, rotationAngle, order, jobId, new JobProgress(progressService, jobId),
+                csvPath, mode, "PDF processed and optimized successfully with real-time progress!", csvSource);
+        }
+
+        private async Task<string> SaveUploadAsync(IFormFile pdfFile)
+        {
+            var uploadsDir = _storage.EnsureCreated();
+            var sourceFilePath = UploadPaths.ForUpload(uploadsDir, pdfFile.FileName);
+            using var stream = new FileStream(sourceFilePath, FileMode.Create, FileAccess.Write);
+            await pdfFile.CopyToAsync(stream);
+            return sourceFilePath;
+        }
+
+        /// <summary>
+        /// Imposes the source next to itself as {name}_A{rotation}_{ORDER}.pdf, verifies the source against the CSV,
+        /// then deletes the source.
+        /// </summary>
+        private async Task<PdfProcessingResponse> ImposeAsync(string sourceFilePath, string originalFileName, int rotationAngle,
+            string order, string jobId, JobProgress? progress, string? csvPath, VerificationMode mode, string successMessage,
+            string? csvSource)
         {
             var stopwatch = Stopwatch.StartNew();
             var response = new PdfProcessingResponse();
-
-            // Variables for file cleanup - declared at method level to ensure availability in finally block
-            string sourceFilePath = "";
-            string directory = "";
-            string fileNameWithoutExtension = "";
-            string extension = "";
+            string? outputFilePath = null;
+            mode = VerificationModes.Normalize(mode);
 
             try
             {
-                // Create uploads directory if it doesn't exist
-                var uploadsDir = System.IO.Path.Combine(_environment.WebRootPath, "uploads");
-                Directory.CreateDirectory(uploadsDir);
-
-                // Save uploaded file
-                sourceFilePath = System.IO.Path.Combine(uploadsDir, $"{Guid.NewGuid()}_{pdfFile.FileName}");
-                using (var stream = new FileStream(sourceFilePath, FileMode.Create, FileAccess.Write))
-                {
-                    await pdfFile.CopyToAsync(stream);
-                }
+                progress?.Stage(ProcessingStage.Initializing, "Setting up processing environment...");
 
                 bool reverseOrder = order.Equals("Rev", StringComparison.OrdinalIgnoreCase);
-                directory = System.IO.Path.GetDirectoryName(sourceFilePath)!;
-                fileNameWithoutExtension = System.IO.Path.GetFileNameWithoutExtension(sourceFilePath);
-                extension = System.IO.Path.GetExtension(sourceFilePath);
-
                 string postfix = $"A{rotationAngle}_{order.ToUpper()}";
-                string outputFilePath = System.IO.Path.Combine(directory, $"{fileNameWithoutExtension}_{postfix}{extension}");
+                string directory = Path.GetDirectoryName(sourceFilePath)!;
+                outputFilePath = Path.Combine(directory,
+                    $"{Path.GetFileNameWithoutExtension(sourceFilePath)}_{postfix}{Path.GetExtension(sourceFilePath)}");
 
-                if (reverseOrder)
+                progress?.Stage(ProcessingStage.PreparingDimensions, "Analyzing document structure...");
+                _logger.LogInformation("Opening source PDF document with {Engine} engine: {SourceFilePath}", _engine.Name, sourceFilePath);
+
+                using (var source = _engine.OpenSource(sourceFilePath))
                 {
-                    ReversePages(sourceFilePath, "reversed");
-                    sourceFilePath = GetNewFilePath(sourceFilePath, "reversed");
-                }
+                    int totalPages = source.PageBoxes.Count;
+                    var plan = ImpositionPlanner.Create(source.PageBoxes, rotationAngle, reverseOrder);
+                    _logger.LogInformation("Source document has {TotalPages} pages → {Sheets} sheets, standard sheet height {HeightMm:F1}mm",
+                        totalPages, plan.Sheets.Count, plan.Sheets.Count > 0 ? plan.Sheets[0].Height * 25.4 / 72 : 0);
 
-                _logger.LogInformation("Opening source PDF document: {SourceFilePath}", sourceFilePath);
+                    progress?.Stage(ProcessingStage.ProcessingPages, "Processing pages with optimized performance...");
+                    int reportInterval = Math.Max(10, totalPages / 50);
+                    int nextReport = 0;
 
-                // Create optimized writer properties for file size reduction
-                // Memory-efficient LRU cache for XObject management (prevents unbounded memory growth)
-                using var xObjectCache = new LRUCache<int, PdfFormXObject>(maxCapacity: 1000);
-                int totalPages;
-
-                // Pre-calculate rotation matrix for performance
-                var (cosAngle, sinAngle) = GetCachedRotationValues(rotationAngle);
-
-                // Process PDF with optimized memory and performance patterns
-                using (PdfDocument sourceDocument = new PdfDocument(CreatePdfReader(sourceFilePath)))
-                using (PdfDocument outputDocument = new PdfDocument(CreatePdfWriter(outputFilePath)))
-                {
-                    totalPages = sourceDocument.GetNumberOfPages();
-                    _logger.LogInformation("Source document has {TotalPages} pages.", totalPages);
-
-                    // Pre-calculate page dimensions in batches to reduce GetPage() calls
-                    var pageDimensions = new PageDimensions[totalPages];
-                    for (int i = 0; i < totalPages; i++)
+                    source.Impose(plan, outputFilePath, (sheetsDone, pagesPlaced) =>
                     {
-                        var page = sourceDocument.GetPage(i + 1);
-                        var pageSize = page.GetPageSize();
-                        pageDimensions[i] = new PageDimensions
+                        if (progress != null && pagesPlaced >= nextReport)
                         {
-                            Width = pageSize.GetWidth(),
-                            Height = pageSize.GetHeight()
-                        };
-                    }
-
-                    float widthInPoints = 317 / 25.4f * 72;
-                    float maxHeightInPoints = 980 / 25.4f * 72;
-
-                    // PRE-CALCULATE STANDARD SHEET HEIGHT
-                    // Simulate sheet calculation to determine consistent height for all sheets
-                    float standardSheetHeight = CalculateStandardSheetHeight(pageDimensions, maxHeightInPoints);
-                    _logger.LogInformation("Standard sheet height calculated: {HeightMm:F1}mm for consistent sheets",
-                        standardSheetHeight * 25.4 / 72);
-
-                    int pageIndex = 0;
-                    int outputPageCount = 0;
-                    int progressReportInterval = Math.Max(10, totalPages / 50); // Progress every 2% or 10 pages minimum
-
-                    while (pageIndex < totalPages)
-                    {
-                        float totalHeight = 0;
-                        int pagesOnCustomSheet = 0;
-
-                        // Use pre-calculated dimensions instead of repeated GetPage() calls
-                        for (int j = pageIndex; j < totalPages; j++)
-                        {
-                            float sourcePageHeight = pageDimensions[j].Height;
-
-                            // EPSILON tolerance check for floating-point precision
-                            if (totalHeight + sourcePageHeight > maxHeightInPoints + EPSILON)
-                            {
-                                break; // Stop adding pages - would exceed sheet height
-                            }
-
-                            totalHeight += sourcePageHeight;  // Accumulate total height
-                            pagesOnCustomSheet++;            // Count pages that fit
+                            nextReport = pagesPlaced + reportInterval;
+                            progress.Pages(pagesPlaced, totalPages, sheetsDone, stopwatch.Elapsed);
                         }
+                    });
 
-                        // USE STANDARD SHEET HEIGHT FOR ALL SHEETS (including last sheet)
-                        PdfPage customPage = outputDocument.AddNewPage(new PageSize(widthInPoints, standardSheetHeight));
-                        PdfCanvas canvas = new PdfCanvas(customPage);
-                        float currentY = standardSheetHeight;  // Start at TOP of the sheet using standard height
-
-                        // Conditional logging to reduce overhead in large file processing
-                        if (totalPages <= 100 || outputPageCount % Math.Max(1, totalPages / 50) == 0)
-                        {
-                            _logger.LogInformation("Sheet {SheetNumber}: {PagesOnSheet} pages, height: {TotalHeightMm:F1}mm",
-                                outputPageCount + 1, pagesOnCustomSheet, totalHeight * 25.4 / 72);
-                        }
-
-                        for (int j = 0; j < pagesOnCustomSheet && pageIndex < totalPages; j++, pageIndex++)
-                        {
-                            PdfPage sourcePage = sourceDocument.GetPage(pageIndex + 1);
-                            var dimensions = pageDimensions[pageIndex]; // Use pre-calculated dimensions
-
-                            // Calculate horizontal centering
-                            float xOffset = (widthInPoints - dimensions.Width) / 2;
-
-                            // CRITICAL Y-POSITION CALCULATION - Move Y position down by page height
-                            currentY -= dimensions.Height;
-
-                            // Use memory-efficient LRU cache for XObject management
-                            if (!xObjectCache.TryGetValue(pageIndex, out PdfFormXObject? pageCopy))
-                            {
-                                pageCopy = sourcePage.CopyAsFormXObject(outputDocument);
-                                xObjectCache.Set(pageIndex, pageCopy);
-                            }
-
-                            // Progress reporting for large files
-                            if (pageIndex % progressReportInterval == 0)
-                            {
-                                var progressPercent = (float)(pageIndex + 1) / totalPages * 100;
-                                var currentPagesPerSecond = (pageIndex + 1) / stopwatch.Elapsed.TotalSeconds;
-                                _logger.LogInformation("Progress: {Progress:F1}% ({Current}/{Total} pages, {Speed:F1} pages/sec)",
-                                    progressPercent, pageIndex + 1, totalPages, currentPagesPerSecond);
-                            }
-
-                            // Optimized rotation handling with pre-calculated values
-                            if (rotationAngle != 0)
-                            {
-                                canvas.SaveState();
-
-                                // Calculate center point for rotation
-                                float centerX = xOffset + (dimensions.Width / 2);
-                                float centerY = currentY + (dimensions.Height / 2);
-
-                                // Use pre-calculated rotation values (no repeated trigonometric calculations)
-                                canvas.ConcatMatrix(1, 0, 0, 1, centerX, centerY);
-                                canvas.ConcatMatrix(cosAngle, sinAngle, -sinAngle, cosAngle, 0, 0);
-                                canvas.ConcatMatrix(1, 0, 0, 1, -centerX, -centerY);
-
-                                canvas.AddXObjectAt(pageCopy, xOffset, currentY);
-                                canvas.RestoreState();
-                            }
-                            else
-                            {
-                                // No rotation - direct placement
-                                canvas.AddXObjectAt(pageCopy, xOffset, currentY);
-                            }
-
-                            // Reduced logging for performance in large files
-                            if (totalPages <= 100 && _logger.IsEnabled(LogLevel.Debug))
-                            {
-                                _logger.LogDebug("Page {PageIndex} placed at Y: {CurrentYMm:F1}mm",
-                                    pageIndex + 1, currentY * 25.4 / 72);
-                            }
-                        }
-
-                        canvas.Release();
-                        outputPageCount++;
-                    }
-
-                    response.OutputPages = outputPageCount;
-
-                    // LRU cache will be disposed automatically via 'using' statement
-                    var finalProcessingTime = stopwatch.Elapsed;
-                    var pagesPerSecond = totalPages / finalProcessingTime.TotalSeconds;
+                    progress?.Stage(ProcessingStage.OptimizingOutput, "Finalizing optimized PDF output...");
+                    var seconds = stopwatch.Elapsed.TotalSeconds;
                     _logger.LogInformation("✅ Optimized processing complete: {TotalPages} pages → {OutputPages} sheets in {ProcessingTime:F1}s ({Speed:F1} pages/sec)",
-                        totalPages, outputPageCount, finalProcessingTime.TotalSeconds, pagesPerSecond);
+                        totalPages, plan.Sheets.Count, seconds, totalPages / seconds);
+
+                    response.InputPages = totalPages;
+                    response.OutputPages = plan.Sheets.Count;
                 }
 
-                // File cleanup will be handled in finally block
+                var cleanFileName = $"{Path.GetFileNameWithoutExtension(originalFileName)}_{postfix}{Path.GetExtension(originalFileName)}";
 
-                var outputFileName = System.IO.Path.GetFileName(outputFilePath);
+                // The source must still exist here: verification reads the uploaded VDP PDF, not the sheets.
+                // Shadow (default): no inline check; the job is unlocked and the source goes to the background worker.
+                var shadow = _verification.Policy == VerificationPolicy.Shadow;
+                var report = shadow
+                    ? new VerificationReport(VerificationOutcome.NotChecked,
+                        "Not checked here: verified in the background (Shadow, advisory only)", mode, 0, response.InputPages, 0,
+                        Array.Empty<LaneFinding>(), Array.Empty<RowProblem>())
+                    { NotCheckedReason = NotCheckedReasons.Shadow, CsvPath = RelativeCsvPath(csvPath) }
+                    : Verify(sourceFilePath, response.InputPages, csvPath, mode, progress,
+                        await LoadApprovalsAsync(jobId, csvPath, mode)) with { CsvPath = RelativeCsvPath(csvPath) };
+                // The record is keyed by job and names the physical output: clean names repeat across jobs.
+                var storedFileName = Path.GetFileName(outputFilePath);
+                await StoreAsync(jobId, csvPath, storedFileName, report);
+                response.JobId = jobId;
+                response.Verification = report;
+                response.StoredFileName = storedFileName;
+                response.DownloadLocked = report.Outcome == VerificationOutcome.Blocked;
+                if (shadow) StageForShadow(jobId, sourceFilePath, originalFileName, csvPath, csvSource);
 
-                // Create clean filename without GUID prefix for download
-                var originalFileName = System.IO.Path.GetFileNameWithoutExtension(pdfFile.FileName);
-                var fileExtension = System.IO.Path.GetExtension(pdfFile.FileName);
-                var cleanFileName = $"{originalFileName}_{postfix}{fileExtension}";
+                progress?.Stage(ProcessingStage.Finalizing, "Preparing download and cleanup...");
 
                 response.Success = true;
-                response.Message = "PDF processed and optimized successfully!";
-                response.OutputFileName = cleanFileName; // Clean name for download
-                response.DownloadUrl = $"/api/pdf/download/{Uri.EscapeDataString(cleanFileName)}";
-                response.InputPages = totalPages;
-
+                response.Message = successMessage;
+                response.OutputFileName = cleanFileName;
+                response.DownloadUrl = response.DownloadLocked ? null : PdfProcessingResponse.JobDownloadUrl(jobId);
                 _logger.LogInformation("PDF with custom-sized pages created successfully! Output file: {OutputFilePath}", outputFilePath);
             }
             catch (Exception ex)
@@ -248,638 +171,149 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 _logger.LogError(ex, "Error processing PDF");
                 response.Success = false;
                 response.Message = $"Error processing PDF: {ex.Message}";
+                progress?.Fail(ex.Message);
+                // A failed job leaves no output behind, so a missing verification record never means
+                // "blocked but unrecorded" (the download lock treats no record as not blocked).
+                if (outputFilePath != null) SafeDeleteFile(outputFilePath, "output of failed job");
             }
             finally
             {
                 stopwatch.Stop();
                 response.ProcessingTimeSpan = stopwatch.Elapsed;
-
-                // CRITICAL: Simple, reliable file cleanup to prevent system overload
-                CleanupTemporaryFiles(sourceFilePath, directory, fileNameWithoutExtension, extension);
-
-                // Removed forced GC.Collect() - let .NET handle memory management naturally for better performance
-            }
-
-            return response;
-        }
-
-        public Task<PdfProcessingResponse> ProcessPdfWithProgressFromPath(
-            string sourceFilePath,
-            string originalFileName,
-            int rotationAngle,
-            string order,
-            string jobId,
-            IProgressService progressService)
-        {
-            var stopwatch = Stopwatch.StartNew();
-            var response = new PdfProcessingResponse();
-
-            // Variables for file cleanup
-            string directory = string.Empty;
-            string fileNameWithoutExtension = string.Empty;
-            string extension = string.Empty;
-
-            // Performance tracking
-            int cacheHitCount = 0;
-            int cacheMissCount = 0;
-            long memoryAtStart = GC.GetTotalMemory(false);
-
-            try
-            {
-                progressService.UpdateStage(jobId, ProcessingStage.Initializing, "Setting up processing environment...");
-
-                bool reverseOrder = order.Equals("Rev", StringComparison.OrdinalIgnoreCase);
-                directory = System.IO.Path.GetDirectoryName(sourceFilePath)!;
-                fileNameWithoutExtension = System.IO.Path.GetFileNameWithoutExtension(sourceFilePath);
-                extension = System.IO.Path.GetExtension(sourceFilePath);
-
-                string postfix = $"A{rotationAngle}_{order.ToUpper()}";
-                string outputFilePath = System.IO.Path.Combine(directory, $"{fileNameWithoutExtension}_{postfix}{extension}");
-
-                if (reverseOrder)
-                {
-                    progressService.UpdateStage(jobId, ProcessingStage.Initializing, "Reversing page order...");
-                    ReversePages(sourceFilePath, "reversed");
-                    sourceFilePath = GetNewFilePath(sourceFilePath, "reversed");
-                }
-
-                _logger.LogInformation("Opening source PDF document: {SourceFilePath}", sourceFilePath);
-
-                using var xObjectCache = new LRUCache<int, PdfFormXObject>(maxCapacity: 1000);
-                int totalPages;
-                var (cosAngle, sinAngle) = GetCachedRotationValues(rotationAngle);
-
-                progressService.UpdateStage(jobId, ProcessingStage.PreparingDimensions, "Analyzing document structure...");
-
-                // Use memory-saving reader for large files
-                using (PdfDocument sourceDocument = new PdfDocument(CreatePdfReader(sourceFilePath)))
-                using (PdfDocument outputDocument = new PdfDocument(CreatePdfWriter(outputFilePath)))
-                {
-                    totalPages = sourceDocument.GetNumberOfPages();
-                    _logger.LogInformation("Source document has {TotalPages} pages.", totalPages);
-
-                    // Initial progress
-                    progressService.UpdateProgress(jobId, new ProcessingProgress
-                    {
-                        JobId = jobId,
-                        Stage = "PreparingDimensions",
-                        CurrentPage = 0,
-                        TotalPages = totalPages,
-                        PercentageComplete = 5,
-                        PagesPerSecond = 0,
-                        EstimatedTimeRemaining = TimeSpan.Zero,
-                        ElapsedTime = stopwatch.Elapsed,
-                        CurrentOperation = "Pre-calculating page dimensions for optimal processing...",
-                        Performance = new PerformanceMetrics
-                        {
-                            MemoryUsageMB = (GC.GetTotalMemory(false) - memoryAtStart) / 1024 / 1024,
-                            CacheHitCount = cacheHitCount,
-                            CacheMissCount = cacheMissCount,
-                            XObjectsCached = 0,
-                            SheetsGenerated = 0
-                        }
-                    });
-
-                    // Pre-calc dimensions
-                    var pageDimensions = new PageDimensions[totalPages];
-                    for (int i = 0; i < totalPages; i++)
-                    {
-                        var page = sourceDocument.GetPage(i + 1);
-                        var pageSize = page.GetPageSize();
-                        pageDimensions[i] = new PageDimensions
-                        {
-                            Width = pageSize.GetWidth(),
-                            Height = pageSize.GetHeight()
-                        };
-
-                        if (i > 0 && i % 100 == 0)
-                        {
-                            var dimensionProgress = 5 + (i * 5 / totalPages);
-                            progressService.UpdateProgress(jobId, new ProcessingProgress
-                            {
-                                JobId = jobId,
-                                Stage = "PreparingDimensions",
-                                CurrentPage = i,
-                                TotalPages = totalPages,
-                                PercentageComplete = dimensionProgress,
-                                CurrentOperation = $"Analyzing page dimensions... ({i}/{totalPages})"
-                            });
-                        }
-                    }
-
-                    float widthInPoints = 317 / 25.4f * 72;
-                    float maxHeightInPoints = 980 / 25.4f * 72;
-
-                    int pageIndex = 0;
-                    int outputPageCount = 0;
-                    int progressReportInterval = Math.Max(10, totalPages / 50);
-
-                    progressService.UpdateStage(jobId, ProcessingStage.ProcessingPages, "Processing pages with optimized performance...");
-
-                    // Use a consistent sheet height across all sheets
-                    float standardSheetHeight = CalculateStandardSheetHeight(pageDimensions, maxHeightInPoints);
-
-                    while (pageIndex < totalPages)
-                    {
-                        float totalHeight = 0;
-                        int pagesOnCustomSheet = 0;
-
-                        for (int j = pageIndex; j < totalPages; j++)
-                        {
-                            float sourcePageHeight = pageDimensions[j].Height;
-                            if (totalHeight + sourcePageHeight > maxHeightInPoints + EPSILON)
-                            {
-                                break;
-                            }
-                            totalHeight += sourcePageHeight;
-                            pagesOnCustomSheet++;
-                        }
-
-                        PdfPage customPage = outputDocument.AddNewPage(new PageSize(widthInPoints, standardSheetHeight));
-                        PdfCanvas canvas = new PdfCanvas(customPage);
-                        float currentY = standardSheetHeight;
-
-                        if (totalPages <= 100 || outputPageCount % Math.Max(1, totalPages / 50) == 0)
-                        {
-                            _logger.LogInformation("Sheet {SheetNumber}: {PagesOnSheet} pages, height: {TotalHeightMm:F1}mm",
-                                outputPageCount + 1, pagesOnCustomSheet, totalHeight * 25.4 / 72);
-                        }
-
-                        for (int j = 0; j < pagesOnCustomSheet && pageIndex < totalPages; j++, pageIndex++)
-                        {
-                            PdfPage sourcePage = sourceDocument.GetPage(pageIndex + 1);
-                            var dimensions = pageDimensions[pageIndex];
-                            float xOffset = (widthInPoints - dimensions.Width) / 2;
-                            currentY -= dimensions.Height;
-
-                            if (!xObjectCache.TryGetValue(pageIndex, out PdfFormXObject? pageCopy))
-                            {
-                                pageCopy = sourcePage.CopyAsFormXObject(outputDocument);
-                                xObjectCache.Set(pageIndex, pageCopy);
-                                cacheMissCount++;
-                            }
-                            else
-                            {
-                                cacheHitCount++;
-                            }
-
-                            if (pageIndex % progressReportInterval == 0)
-                            {
-                                var progressPercent = 10 + (pageIndex * 80 / totalPages);
-                                var currentPagesPerSecond = (pageIndex + 1) / stopwatch.Elapsed.TotalSeconds;
-                                var remainingPages = totalPages - (pageIndex + 1);
-                                var etaSeconds = remainingPages / Math.Max(currentPagesPerSecond, 0.1);
-
-                                progressService.UpdateProgress(jobId, new ProcessingProgress
-                                {
-                                    JobId = jobId,
-                                    Stage = "ProcessingPages",
-                                    CurrentPage = pageIndex + 1,
-                                    TotalPages = totalPages,
-                                    PercentageComplete = progressPercent,
-                                    PagesPerSecond = currentPagesPerSecond,
-                                    EstimatedTimeRemaining = TimeSpan.FromSeconds(etaSeconds),
-                                    ElapsedTime = stopwatch.Elapsed,
-                                    CurrentOperation = $"Processing pages {pageIndex - pagesOnCustomSheet + 1}-{pageIndex + 1} (Sheet {outputPageCount + 1})",
-                                    Performance = new PerformanceMetrics
-                                    {
-                                        MemoryUsageMB = (GC.GetTotalMemory(false) - memoryAtStart) / 1024 / 1024,
-                                        CacheHitCount = cacheHitCount,
-                                        CacheMissCount = cacheMissCount,
-                                        XObjectsCached = xObjectCache.Count,
-                                        SheetsGenerated = outputPageCount
-                                    }
-                                });
-                            }
-
-                            if (rotationAngle != 0)
-                            {
-                                canvas.SaveState();
-                                float centerX = xOffset + (dimensions.Width / 2);
-                                float centerY = currentY + (dimensions.Height / 2);
-                                canvas.ConcatMatrix(1, 0, 0, 1, centerX, centerY);
-                                canvas.ConcatMatrix(cosAngle, sinAngle, -sinAngle, cosAngle, 0, 0);
-                                canvas.ConcatMatrix(1, 0, 0, 1, -centerX, -centerY);
-                                canvas.AddXObjectAt(pageCopy, xOffset, currentY);
-                                canvas.RestoreState();
-                            }
-                            else
-                            {
-                                canvas.AddXObjectAt(pageCopy, xOffset, currentY);
-                            }
-                        }
-
-                        canvas.Release();
-                        outputPageCount++;
-                    }
-
-                    response.OutputPages = outputPageCount;
-
-                    progressService.UpdateStage(jobId, ProcessingStage.OptimizingOutput, "Finalizing optimized PDF output...");
-
-                    var finalProcessingTime = stopwatch.Elapsed;
-                    var pagesPerSecond = totalPages / finalProcessingTime.TotalSeconds;
-                    _logger.LogInformation("✅ Optimized processing complete: {TotalPages} pages → {OutputPages} sheets in {ProcessingTime:F1}s ({Speed:F1} pages/sec)",
-                        totalPages, outputPageCount, finalProcessingTime.TotalSeconds, pagesPerSecond);
-
-                    progressService.UpdateProgress(jobId, new ProcessingProgress
-                    {
-                        JobId = jobId,
-                        Stage = "OptimizingOutput",
-                        CurrentPage = totalPages,
-                        TotalPages = totalPages,
-                        PercentageComplete = 95,
-                        PagesPerSecond = pagesPerSecond,
-                        EstimatedTimeRemaining = TimeSpan.FromSeconds(5),
-                        ElapsedTime = stopwatch.Elapsed,
-                        CurrentOperation = "Applying final optimizations and generating download...",
-                        Performance = new PerformanceMetrics
-                        {
-                            MemoryUsageMB = (GC.GetTotalMemory(false) - memoryAtStart) / 1024 / 1024,
-                            CacheHitCount = cacheHitCount,
-                            CacheMissCount = cacheMissCount,
-                            XObjectsCached = xObjectCache.Count,
-                            SheetsGenerated = outputPageCount
-                        }
-                    });
-                }
-
-                progressService.UpdateStage(jobId, ProcessingStage.Finalizing, "Preparing download and cleanup...");
-
-                var outputFileName = System.IO.Path.GetFileName(outputFilePath);
-                var originalBase = System.IO.Path.GetFileNameWithoutExtension(originalFileName);
-                var fileExtension = System.IO.Path.GetExtension(originalFileName);
-                var cleanFileName = $"{originalBase}_{postfix}{fileExtension}";
-
-                response.Success = true;
-                response.Message = "PDF processed and optimized successfully with real-time progress!";
-                response.OutputFileName = cleanFileName;
-                response.DownloadUrl = $"/api/pdf/download/{Uri.EscapeDataString(cleanFileName)}";
-                response.InputPages = totalPages;
-                _logger.LogInformation("PDF with custom-sized pages created successfully! Output file: {OutputFilePath}", outputFilePath);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error processing PDF with progress (from path)");
-                response.Success = false;
-                response.Message = $"Error processing PDF: {ex.Message}";
-                progressService.FailJob(jobId, ex.Message);
-            }
-            finally
-            {
-                stopwatch.Stop();
-                response.ProcessingTimeSpan = stopwatch.Elapsed;
-                CleanupTemporaryFiles(sourceFilePath, directory, fileNameWithoutExtension, extension);
-            }
-
-            return Task.FromResult(response);
-        }
-
-        public async Task<PdfProcessingResponse> ProcessPdfWithProgress(IFormFile pdfFile, int rotationAngle, string order, string jobId, IProgressService progressService)
-        {
-            var stopwatch = Stopwatch.StartNew();
-            var response = new PdfProcessingResponse();
-
-            // Variables for file cleanup - declared at method level to ensure availability in finally block
-            string sourceFilePath = "";
-            string directory = "";
-            string fileNameWithoutExtension = "";
-            string extension = "";
-
-            // Performance tracking
-            int cacheHitCount = 0;
-            int cacheMissCount = 0;
-            long memoryAtStart = GC.GetTotalMemory(false);
-
-            try
-            {
-                progressService.UpdateStage(jobId, ProcessingStage.Initializing, "Setting up processing environment...");
-
-                // Create uploads directory if it doesn't exist
-                var uploadsDir = System.IO.Path.Combine(_environment.WebRootPath, "uploads");
-                Directory.CreateDirectory(uploadsDir);
-
-                // Save uploaded file
-                sourceFilePath = System.IO.Path.Combine(uploadsDir, $"{Guid.NewGuid()}_{pdfFile.FileName}");
-                using (var stream = new FileStream(sourceFilePath, FileMode.Create, FileAccess.Write))
-                {
-                    await pdfFile.CopyToAsync(stream);
-                }
-
-                bool reverseOrder = order.Equals("Rev", StringComparison.OrdinalIgnoreCase);
-                directory = System.IO.Path.GetDirectoryName(sourceFilePath)!;
-                fileNameWithoutExtension = System.IO.Path.GetFileNameWithoutExtension(sourceFilePath);
-                extension = System.IO.Path.GetExtension(sourceFilePath);
-
-                string postfix = $"A{rotationAngle}_{order.ToUpper()}";
-                string outputFilePath = System.IO.Path.Combine(directory, $"{fileNameWithoutExtension}_{postfix}{extension}");
-
-                if (reverseOrder)
-                {
-                    progressService.UpdateStage(jobId, ProcessingStage.Initializing, "Reversing page order...");
-                    ReversePages(sourceFilePath, "reversed");
-                    sourceFilePath = GetNewFilePath(sourceFilePath, "reversed");
-                }
-
-                _logger.LogInformation("Opening source PDF document: {SourceFilePath}", sourceFilePath);
-
-                // Create optimized writer properties for file size reduction
-                // Memory-efficient LRU cache for XObject management (prevents unbounded memory growth)
-                using var xObjectCache = new LRUCache<int, PdfFormXObject>(maxCapacity: 1000);
-                int totalPages;
-
-                // Pre-calculate rotation matrix for performance
-                var (cosAngle, sinAngle) = GetCachedRotationValues(rotationAngle);
-
-                progressService.UpdateStage(jobId, ProcessingStage.PreparingDimensions, "Analyzing document structure...");
-
-                // Process PDF with optimized memory and performance patterns
-                using (PdfDocument sourceDocument = new PdfDocument(CreatePdfReader(sourceFilePath)))
-                using (PdfDocument outputDocument = new PdfDocument(CreatePdfWriter(outputFilePath)))
-                {
-                    totalPages = sourceDocument.GetNumberOfPages();
-                    _logger.LogInformation("Source document has {TotalPages} pages.", totalPages);
-
-                    // Update initial progress
-                    progressService.UpdateProgress(jobId, new ProcessingProgress
-                    {
-                        JobId = jobId,
-                        Stage = "PreparingDimensions",
-                        CurrentPage = 0,
-                        TotalPages = totalPages,
-                        PercentageComplete = 5,
-                        PagesPerSecond = 0,
-                        EstimatedTimeRemaining = TimeSpan.Zero,
-                        ElapsedTime = stopwatch.Elapsed,
-                        CurrentOperation = "Pre-calculating page dimensions for optimal processing...",
-                        Performance = new PerformanceMetrics
-                        {
-                            MemoryUsageMB = (GC.GetTotalMemory(false) - memoryAtStart) / 1024 / 1024,
-                            CacheHitCount = cacheHitCount,
-                            CacheMissCount = cacheMissCount,
-                            XObjectsCached = 0,
-                            SheetsGenerated = 0
-                        }
-                    });
-
-                    // Pre-calculate page dimensions in batches to reduce GetPage() calls
-                    var pageDimensions = new PageDimensions[totalPages];
-                    for (int i = 0; i < totalPages; i++)
-                    {
-                        var page = sourceDocument.GetPage(i + 1);
-                        var pageSize = page.GetPageSize();
-                        pageDimensions[i] = new PageDimensions
-                        {
-                            Width = pageSize.GetWidth(),
-                            Height = pageSize.GetHeight()
-                        };
-
-                        // Update progress every 100 pages during dimension calculation
-                        if (i > 0 && i % 100 == 0)
-                        {
-                            var dimensionProgress = 5 + (i * 5 / totalPages); // 5-10% for dimension calculation
-                            progressService.UpdateProgress(jobId, new ProcessingProgress
-                            {
-                                JobId = jobId,
-                                Stage = "PreparingDimensions",
-                                CurrentPage = i,
-                                TotalPages = totalPages,
-                                PercentageComplete = dimensionProgress,
-                                CurrentOperation = $"Analyzing page dimensions... ({i}/{totalPages})"
-                            });
-                        }
-                    }
-
-                    float widthInPoints = 317 / 25.4f * 72;
-                    float maxHeightInPoints = 980 / 25.4f * 72;
-
-                    // PRE-CALCULATE STANDARD SHEET HEIGHT (progress version)
-                    float standardSheetHeight = CalculateStandardSheetHeight(pageDimensions, maxHeightInPoints);
-                    _logger.LogInformation("Standard sheet height calculated: {HeightMm:F1}mm for consistent sheets",
-                        standardSheetHeight * 25.4 / 72);
-
-                    int pageIndex = 0;
-                    int outputPageCount = 0;
-                    int progressReportInterval = Math.Max(10, totalPages / 50); // Progress every 2% or 10 pages minimum
-
-                    progressService.UpdateStage(jobId, ProcessingStage.ProcessingPages, "Processing pages with optimized performance...");
-
-                    while (pageIndex < totalPages)
-                    {
-                        float totalHeight = 0;
-                        int pagesOnCustomSheet = 0;
-
-                        // Use pre-calculated dimensions instead of repeated GetPage() calls
-                        for (int j = pageIndex; j < totalPages; j++)
-                        {
-                            float sourcePageHeight = pageDimensions[j].Height;
-
-                            // EPSILON tolerance check for floating-point precision
-                            if (totalHeight + sourcePageHeight > maxHeightInPoints + EPSILON)
-                            {
-                                break; // Stop adding pages - would exceed sheet height
-                            }
-
-                            totalHeight += sourcePageHeight;  // Accumulate total height
-                            pagesOnCustomSheet++;            // Count pages that fit
-                        }
-
-                        // USE STANDARD SHEET HEIGHT FOR ALL SHEETS (progress version)
-                        PdfPage customPage = outputDocument.AddNewPage(new PageSize(widthInPoints, standardSheetHeight));
-                        PdfCanvas canvas = new PdfCanvas(customPage);
-                        float currentY = standardSheetHeight;  // Start at TOP using standard height
-
-                        // Conditional logging to reduce overhead in large file processing
-                        if (totalPages <= 100 || outputPageCount % Math.Max(1, totalPages / 50) == 0)
-                        {
-                            _logger.LogInformation("Sheet {SheetNumber}: {PagesOnSheet} pages, height: {TotalHeightMm:F1}mm",
-                                outputPageCount + 1, pagesOnCustomSheet, totalHeight * 25.4 / 72);
-                        }
-
-                        for (int j = 0; j < pagesOnCustomSheet && pageIndex < totalPages; j++, pageIndex++)
-                        {
-                            PdfPage sourcePage = sourceDocument.GetPage(pageIndex + 1);
-                            var dimensions = pageDimensions[pageIndex]; // Use pre-calculated dimensions
-
-                            // Calculate horizontal centering
-                            float xOffset = (widthInPoints - dimensions.Width) / 2;
-
-                            // CRITICAL Y-POSITION CALCULATION - Move Y position down by page height
-                            currentY -= dimensions.Height;
-
-                            // Use memory-efficient LRU cache for XObject management
-                            if (!xObjectCache.TryGetValue(pageIndex, out PdfFormXObject? pageCopy))
-                            {
-                                pageCopy = sourcePage.CopyAsFormXObject(outputDocument);
-                                xObjectCache.Set(pageIndex, pageCopy);
-                                cacheMissCount++;
-                            }
-                            else
-                            {
-                                cacheHitCount++;
-                            }
-
-                            // Enhanced progress reporting for large files
-                            if (pageIndex % progressReportInterval == 0)
-                            {
-                                var progressPercent = 10 + (pageIndex * 80 / totalPages); // 10-90% for processing
-                                var currentPagesPerSecond = (pageIndex + 1) / stopwatch.Elapsed.TotalSeconds;
-                                var remainingPages = totalPages - (pageIndex + 1);
-                                var etaSeconds = remainingPages / Math.Max(currentPagesPerSecond, 0.1);
-
-                                progressService.UpdateProgress(jobId, new ProcessingProgress
-                                {
-                                    JobId = jobId,
-                                    Stage = "ProcessingPages",
-                                    CurrentPage = pageIndex + 1,
-                                    TotalPages = totalPages,
-                                    PercentageComplete = progressPercent,
-                                    PagesPerSecond = currentPagesPerSecond,
-                                    EstimatedTimeRemaining = TimeSpan.FromSeconds(etaSeconds),
-                                    ElapsedTime = stopwatch.Elapsed,
-                                    CurrentOperation = $"Processing pages {pageIndex - pagesOnCustomSheet + 1}-{pageIndex + 1} (Sheet {outputPageCount + 1})",
-                                    Performance = new PerformanceMetrics
-                                    {
-                                        MemoryUsageMB = (GC.GetTotalMemory(false) - memoryAtStart) / 1024 / 1024,
-                                        CacheHitCount = cacheHitCount,
-                                        CacheMissCount = cacheMissCount,
-                                        XObjectsCached = xObjectCache.Count,
-                                        SheetsGenerated = outputPageCount
-                                    }
-                                });
-                            }
-
-                            // Optimized rotation handling with pre-calculated values
-                            if (rotationAngle != 0)
-                            {
-                                canvas.SaveState();
-
-                                // Calculate center point for rotation
-                                float centerX = xOffset + (dimensions.Width / 2);
-                                float centerY = currentY + (dimensions.Height / 2);
-
-                                // Use pre-calculated rotation values (no repeated trigonometric calculations)
-                                canvas.ConcatMatrix(1, 0, 0, 1, centerX, centerY);
-                                canvas.ConcatMatrix(cosAngle, sinAngle, -sinAngle, cosAngle, 0, 0);
-                                canvas.ConcatMatrix(1, 0, 0, 1, -centerX, -centerY);
-
-                                canvas.AddXObjectAt(pageCopy, xOffset, currentY);
-                                canvas.RestoreState();
-                            }
-                            else
-                            {
-                                // No rotation - direct placement
-                                canvas.AddXObjectAt(pageCopy, xOffset, currentY);
-                            }
-
-                            // Reduced logging for performance in large files
-                            if (totalPages <= 100 && _logger.IsEnabled(LogLevel.Debug))
-                            {
-                                _logger.LogDebug("Page {PageIndex} placed at Y: {CurrentYMm:F1}mm",
-                                    pageIndex + 1, currentY * 25.4 / 72);
-                            }
-                        }
-
-                        canvas.Release();
-                        outputPageCount++;
-                    }
-
-                    response.OutputPages = outputPageCount;
-
-                    progressService.UpdateStage(jobId, ProcessingStage.OptimizingOutput, "Finalizing optimized PDF output...");
-
-                    // LRU cache will be disposed automatically via 'using' statement
-                    var finalProcessingTime = stopwatch.Elapsed;
-                    var pagesPerSecond = totalPages / finalProcessingTime.TotalSeconds;
-                    _logger.LogInformation("✅ Optimized processing complete: {TotalPages} pages → {OutputPages} sheets in {ProcessingTime:F1}s ({Speed:F1} pages/sec)",
-                        totalPages, outputPageCount, finalProcessingTime.TotalSeconds, pagesPerSecond);
-
-                    // Final progress update before completion
-                    progressService.UpdateProgress(jobId, new ProcessingProgress
-                    {
-                        JobId = jobId,
-                        Stage = "OptimizingOutput",
-                        CurrentPage = totalPages,
-                        TotalPages = totalPages,
-                        PercentageComplete = 95,
-                        PagesPerSecond = pagesPerSecond,
-                        EstimatedTimeRemaining = TimeSpan.FromSeconds(5),
-                        ElapsedTime = stopwatch.Elapsed,
-                        CurrentOperation = "Applying final optimizations and generating download...",
-                        Performance = new PerformanceMetrics
-                        {
-                            MemoryUsageMB = (GC.GetTotalMemory(false) - memoryAtStart) / 1024 / 1024,
-                            CacheHitCount = cacheHitCount,
-                            CacheMissCount = cacheMissCount,
-                            XObjectsCached = xObjectCache.Count,
-                            SheetsGenerated = outputPageCount
-                        }
-                    });
-                }
-
-                progressService.UpdateStage(jobId, ProcessingStage.Finalizing, "Preparing download and cleanup...");
-
-                var outputFileName = System.IO.Path.GetFileName(outputFilePath);
-
-                // Create clean filename without GUID prefix for download
-                var originalFileName = System.IO.Path.GetFileNameWithoutExtension(pdfFile.FileName);
-                var fileExtension = System.IO.Path.GetExtension(pdfFile.FileName);
-                var cleanFileName = $"{originalFileName}_{postfix}{fileExtension}";
-
-                response.Success = true;
-                response.Message = "PDF processed and optimized successfully with real-time progress!";
-                response.OutputFileName = cleanFileName; // Clean name for download
-                response.DownloadUrl = $"/api/pdf/download/{Uri.EscapeDataString(cleanFileName)}";
-                response.InputPages = totalPages;
-
-                _logger.LogInformation("PDF with custom-sized pages created successfully! Output file: {OutputFilePath}", outputFilePath);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Error processing PDF with progress");
-                response.Success = false;
-                response.Message = $"Error processing PDF: {ex.Message}";
-                progressService.FailJob(jobId, ex.Message);
-            }
-            finally
-            {
-                stopwatch.Stop();
-                response.ProcessingTimeSpan = stopwatch.Elapsed;
-
-                // CRITICAL: Simple, reliable file cleanup to prevent system overload
-                CleanupTemporaryFiles(sourceFilePath, directory, fileNameWithoutExtension, extension);
-
-                // Removed forced GC.Collect() - let .NET handle memory management naturally for better performance
-            }
-
-            return response;
-        }
-
-        private void CleanupTemporaryFiles(string sourceFilePath, string directory, string fileNameWithoutExtension, string extension)
-        {
-            try
-            {
-                // Clean up source file
                 SafeDeleteFile(sourceFilePath, "source file");
+            }
 
-                // Clean up potential reversed file
-                if (!string.IsNullOrEmpty(directory) && !string.IsNullOrEmpty(fileNameWithoutExtension))
-                {
-                    var reversedFilePath = System.IO.Path.Combine(directory, $"{fileNameWithoutExtension}_reversed{extension}");
-                    SafeDeleteFile(reversedFilePath, "reversed file");
-                }
+            return response;
+        }
 
-                // Clean up any optimization temp files (from previous versions)
-                if (!string.IsNullOrEmpty(directory) && !string.IsNullOrEmpty(fileNameWithoutExtension))
-                {
-                    CleanupFilesByPattern(directory, $"{fileNameWithoutExtension}*_optimized{extension}");
-                }
-
-                _logger.LogInformation("✅ File cleanup completed successfully");
+        /// <summary>
+        /// Hands the uploaded PDF to the Shadow worker once the output is registered. Never fails the job: a full spool
+        /// or a staging error is recorded for the coverage report and the source is cleaned up as usual.
+        /// </summary>
+        private void StageForShadow(string jobId, string sourceFilePath, string originalFileName, string? csvPath, string? csvSource)
+        {
+            if (_shadow is null)
+            {
+                _logger.LogWarning("Shadow policy without a Shadow spool: job {JobId} is not verified in the background", jobId);
+                return;
+            }
+            try
+            {
+                var staged = _shadow.Stage(jobId, sourceFilePath, originalFileName, csvPath, VerificationPolicy.Shadow, csvSource);
+                _logger.LogInformation("Shadow job {JobId}: {Staged}", jobId, staged);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "⚠️ File cleanup encountered errors, but processing continued");
+                _logger.LogError(ex, "Shadow job {JobId}: staging failed; the job itself is unaffected", jobId);
+                try { _shadow.RecordFailedStage(jobId, originalFileName, ex.Message); }
+                catch (Exception inner) { _logger.LogError(inner, "Shadow job {JobId}: could not record the staging failure", jobId); }
+            }
+        }
+
+        // Reports name the CSV relative to CermRoot so no absolute server path reaches the browser.
+        private string? RelativeCsvPath(string? csvPath)
+        {
+            if (string.IsNullOrWhiteSpace(csvPath)) return null;
+            var root = _verification.CermRoot;
+            if (!string.IsNullOrWhiteSpace(root))
+            {
+                var relative = Path.GetRelativePath(root, csvPath);
+                if (!relative.StartsWith("..", StringComparison.Ordinal) && !Path.IsPathRooted(relative))
+                    return relative.Replace('\\', '/');
+            }
+            return Path.GetFileName(csvPath);
+        }
+
+        /// <summary>
+        /// The fixed-barcode approvals of the job's customer/format scope. When they cannot be read the job is
+        /// verified without any (fail closed: an unconfirmed fixed barcode then blocks).
+        /// </summary>
+        private async Task<IReadOnlyCollection<FixedBarcodeApproval>> LoadApprovalsAsync(string jobId, string? csvPath, VerificationMode mode)
+        {
+            if (mode == VerificationMode.Off || string.IsNullOrWhiteSpace(csvPath)) return Array.Empty<FixedBarcodeApproval>();
+            var scope = CermScope.For(_verification.CermRoot, csvPath, jobId);
+            try
+            {
+                return await _verificationStore.GetApprovalsAsync(scope);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Fixed-barcode approvals for {Scope} could not be read; verifying job {JobId} without them",
+                    scope, jobId);
+                return Array.Empty<FixedBarcodeApproval>();
+            }
+        }
+
+        private VerificationReport Verify(string sourceFilePath, int pdfPages, string? csvPath, VerificationMode mode,
+            JobProgress? progress, IReadOnlyCollection<FixedBarcodeApproval> approvals)
+        {
+            VerificationReport Ended(VerificationOutcome outcome, string headline, int csvRows = 0, string? reason = null) =>
+                new(outcome, headline, mode, csvRows, pdfPages, 0, Array.Empty<LaneFinding>(), Array.Empty<RowProblem>())
+                    { NotCheckedReason = reason };
+
+            if (mode == VerificationMode.Off)
+                return Ended(VerificationOutcome.NotChecked, "Not checked: verification is off", reason: NotCheckedReasons.Off);
+            if (string.IsNullOrWhiteSpace(csvPath))
+                return Ended(VerificationOutcome.NotChecked, "Not checked: no CSV chosen", reason: NotCheckedReasons.NoCsv);
+
+            progress?.Stage(ProcessingStage.Verifying, $"Checking barcodes against {Path.GetFileName(csvPath)}...");
+
+            VerificationCsv csv;
+            try
+            {
+                var read = VerificationCsv.Read(csvPath);
+                if (read.Csv is null)
+                {
+                    // Readable, but not a layout the check understands: say so instead of blocking (decision D2).
+                    _logger.LogInformation("Verification CSV layout not supported ({Reason}): {CsvPath}", read.ReasonCode, csvPath);
+                    return Ended(VerificationOutcome.NotChecked, read.Headline!, reason: read.ReasonCode);
+                }
+                csv = read.Csv;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+            {
+                // An operator-chosen CSV that cannot be read must not pass silently as "not checked".
+                _logger.LogWarning(ex, "Verification CSV could not be read: {CsvPath}", csvPath);
+                return Ended(VerificationOutcome.Blocked, $"CSV could not be read: {ex.Message}");
+            }
+
+            try
+            {
+                var stopwatch = Stopwatch.StartNew();
+                var report = CsvVerifier.Verify(csv, () => _inspectors.Open(sourceFilePath), mode, _verification,
+                    (done, total) => progress?.Verifying(done, total, stopwatch.Elapsed),
+                    Math.Max(1, _verification.MaxDegreeOfParallelism), approvals);
+                _logger.LogInformation("🔎 Verification {Outcome} in {Seconds:F1}s ({Mode}, {Rows} rows): {Headline}",
+                    report.Outcome, stopwatch.Elapsed.TotalSeconds, mode, report.RowsChecked, report.Headline);
+                return report;
+            }
+            catch (Exception ex)
+            {
+                // Fail closed: a check that could not run must not look like a pass.
+                _logger.LogError(ex, "Verification could not run for {CsvPath}", csvPath);
+                return Ended(VerificationOutcome.Blocked, $"Verification could not run: {ex.Message}", csv.RowCount);
+            }
+        }
+
+        /// <summary>
+        /// Stores the report. A job that already has an override is never re-saved (its audit trail is kept).
+        /// A Blocked report that cannot be stored fails the job, since the download lock depends on the store.
+        /// </summary>
+        private async Task StoreAsync(string jobId, string? csvPath, string outputFileName, VerificationReport report)
+        {
+            try
+            {
+                var existing = await _verificationStore.GetByJobAsync(jobId);
+                if (existing?.OverrideAt != null)
+                {
+                    _logger.LogWarning("Job {JobId} already has a verification override; stored result kept", jobId);
+                    return;
+                }
+                await _verificationStore.SaveAsync(jobId, csvPath, outputFileName, report);
+            }
+            catch (Exception ex) when (report.Outcome != VerificationOutcome.Blocked)
+            {
+                _logger.LogError(ex, "Could not store verification result ({Outcome}) for job {JobId}", report.Outcome, jobId);
             }
         }
 
@@ -890,7 +324,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
                 if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath))
                 {
                     File.Delete(filePath);
-                    _logger.LogDebug("🗑️ Deleted {FileType}: {FileName}", fileType, System.IO.Path.GetFileName(filePath));
+                    _logger.LogDebug("🗑️ Deleted {FileType}: {FileName}", fileType, Path.GetFileName(filePath));
                 }
             }
             catch (Exception ex)
@@ -899,152 +333,64 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             }
         }
 
-        private void CleanupFilesByPattern(string directory, string pattern)
+        /// <summary>Thin adapter from imposition progress to the job's progress feed.</summary>
+        private sealed class JobProgress
         {
-            try
+            private readonly IProgressService _service;
+            private readonly string _jobId;
+            private readonly long _memoryAtStart = GC.GetTotalMemory(false);
+
+            public JobProgress(IProgressService service, string jobId)
             {
-                var files = Directory.GetFiles(directory, pattern);
-                foreach (var file in files)
+                _service = service;
+                _jobId = jobId;
+            }
+
+            public void Stage(ProcessingStage stage, string message) => _service.UpdateStage(_jobId, stage, message);
+
+            public void Fail(string message) => _service.FailJob(_jobId, message);
+
+            /// <summary>Verification progress, mapped to 90–99 % after the imposition's 10–90 %.</summary>
+            public void Verifying(int rowsDone, int rowsTotal, TimeSpan elapsed)
+            {
+                var perSecond = rowsDone / Math.Max(elapsed.TotalSeconds, 0.001);
+                _service.UpdateProgress(_jobId, new ProcessingProgress
                 {
-                    try
+                    JobId = _jobId,
+                    Stage = nameof(ProcessingStage.Verifying),
+                    CurrentPage = rowsDone,
+                    TotalPages = rowsTotal,
+                    PercentageComplete = 90 + (rowsDone * 9f / Math.Max(rowsTotal, 1)),
+                    PagesPerSecond = perSecond,
+                    EstimatedTimeRemaining = TimeSpan.FromSeconds((rowsTotal - rowsDone) / Math.Max(perSecond, 0.1)),
+                    ElapsedTime = elapsed,
+                    CurrentOperation = $"Checking barcodes (row {rowsDone} of {rowsTotal})"
+                });
+            }
+
+            public void Pages(int pagesPlaced, int totalPages, int sheetsDone, TimeSpan elapsed)
+            {
+                var pagesPerSecond = pagesPlaced / Math.Max(elapsed.TotalSeconds, 0.001);
+                var etaSeconds = (totalPages - pagesPlaced) / Math.Max(pagesPerSecond, 0.1);
+                _service.UpdateProgress(_jobId, new ProcessingProgress
+                {
+                    JobId = _jobId,
+                    Stage = "ProcessingPages",
+                    CurrentPage = pagesPlaced,
+                    TotalPages = totalPages,
+                    PercentageComplete = 10 + (pagesPlaced * 80 / Math.Max(totalPages, 1)),
+                    PagesPerSecond = pagesPerSecond,
+                    EstimatedTimeRemaining = TimeSpan.FromSeconds(etaSeconds),
+                    ElapsedTime = elapsed,
+                    CurrentOperation = $"Processing pages (Sheet {sheetsDone})",
+                    Performance = new PerformanceMetrics
                     {
-                        File.Delete(file);
-                        _logger.LogDebug("🗑️ Deleted temp file: {FileName}", System.IO.Path.GetFileName(file));
+                        MemoryUsageMB = (GC.GetTotalMemory(false) - _memoryAtStart) / 1024 / 1024,
+                        CacheMissCount = pagesPlaced, // every page is copied exactly once
+                        SheetsGenerated = sheetsDone
                     }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "⚠️ Failed to delete temp file: {FilePath}", file);
-                    }
-                }
+                });
             }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "⚠️ Failed to cleanup files by pattern: {Pattern}", pattern);
-            }
-        }
-
-        private static void ReversePages(string filePath, string postfix)
-        {
-            var stopwatch = Stopwatch.StartNew();
-            string newFilePath = GetNewFilePath(filePath, postfix);
-
-            // Create optimized writer properties for file size reduction
-            using (PdfDocument sourceDocument = new PdfDocument(CreatePdfReader(filePath)))
-            using (PdfDocument newDocument = new PdfDocument(CreatePdfWriter(newFilePath)))
-            {
-                int pageCount = sourceDocument.GetNumberOfPages();
-
-                for (int i = pageCount; i >= 1; i--)
-                {
-                    PdfPage page = sourceDocument.GetPage(i);
-                    newDocument.AddPage(page.CopyTo(newDocument));
-                }
-            }
-
-            stopwatch.Stop();
-            Console.WriteLine($"ReversePages took {stopwatch.ElapsedMilliseconds} ms");
-        }
-
-        private static string GetNewFilePath(string filePath, string postfix)
-        {
-            string directory = System.IO.Path.GetDirectoryName(filePath)!;
-            string fileNameWithoutExtension = System.IO.Path.GetFileNameWithoutExtension(filePath);
-            string extension = System.IO.Path.GetExtension(filePath);
-            return System.IO.Path.Combine(directory, $"{fileNameWithoutExtension}_{postfix}{extension}");
-        }
-
-        private static WriterProperties CreateWriterProperties()
-        {
-            return new WriterProperties()
-                .SetCompressionLevel(CompressionConstants.BEST_COMPRESSION)
-                .SetFullCompressionMode(true);
-        }
-
-        private static PdfWriter CreatePdfWriter(string path)
-        {
-            var writer = new PdfWriter(path, CreateWriterProperties());
-            writer.SetSmartMode(true);
-            return writer;
-        }
-
-        private static PdfReader CreatePdfReader(string path)
-        {
-            return new PdfReader(path);
-        }
-
-
-        /// <summary>
-        /// Calculate consistent sheet height based on the most common page arrangement
-        /// This ensures all sheets (including the last one) have the same height
-        /// </summary>
-        private float CalculateStandardSheetHeight(PageDimensions[] pageDimensions, float maxHeightInPoints)
-        {
-            if (pageDimensions.Length == 0)
-                return maxHeightInPoints;
-
-            // Simulate the first few sheets to find the most common pattern
-            var sheetHeights = new List<float>();
-            int simulatedPageIndex = 0;
-            int maxSheetsToSimulate = Math.Min(10, (int)Math.Ceiling(pageDimensions.Length / 10.0)); // Sample first 10 sheets or 10% of pages
-
-            while (simulatedPageIndex < pageDimensions.Length && sheetHeights.Count < maxSheetsToSimulate)
-            {
-                float simulatedTotalHeight = 0;
-                int simulatedPagesOnSheet = 0;
-
-                // Calculate how many pages fit on this simulated sheet
-                for (int j = simulatedPageIndex; j < pageDimensions.Length; j++)
-                {
-                    float pageHeight = pageDimensions[j].Height;
-
-                    if (simulatedTotalHeight + pageHeight > maxHeightInPoints + EPSILON)
-                    {
-                        break;
-                    }
-
-                    simulatedTotalHeight += pageHeight;
-                    simulatedPagesOnSheet++;
-                }
-
-                if (simulatedPagesOnSheet > 0)
-                {
-                    sheetHeights.Add(simulatedTotalHeight);
-                    simulatedPageIndex += simulatedPagesOnSheet;
-                }
-                else
-                {
-                    break;
-                }
-            }
-
-            // Find the most common height (or use the first one if all are similar)
-            if (sheetHeights.Count == 0)
-                return maxHeightInPoints;
-
-            // Use the height from the first full sheet as the standard
-            // This works well for consistent page sizes
-            float standardHeight = sheetHeights[0];
-
-            // If the first sheet seems too small (less than 50% of max), try to find a better one
-            if (standardHeight < maxHeightInPoints * 0.5f && sheetHeights.Count > 1)
-            {
-                standardHeight = sheetHeights.Where(h => h >= maxHeightInPoints * 0.5f).FirstOrDefault(sheetHeights[0]);
-            }
-
-            return standardHeight;
-        }
-
-        /// <summary>
-        /// Get cached rotation values to avoid repeated trigonometric calculations
-        /// Significant performance improvement for large files with rotation
-        /// </summary>
-        private static (float cos, float sin) GetCachedRotationValues(int rotationAngle)
-        {
-            return _rotationCache.GetOrAdd(rotationAngle, angle =>
-            {
-                var radians = Math.PI * angle / 180.0;
-                return ((float)Math.Cos(radians), (float)Math.Sin(radians));
-            });
         }
     }
 }

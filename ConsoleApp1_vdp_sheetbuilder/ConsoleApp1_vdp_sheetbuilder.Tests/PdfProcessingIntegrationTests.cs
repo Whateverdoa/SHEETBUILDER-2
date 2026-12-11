@@ -65,6 +65,24 @@ public sealed class PdfProcessingIntegrationTests
         Assert.NotEmpty(bytes);
     }
 
+    [Fact]
+    public async Task ProcessPdf_WithoutCsv_IsNotCheckedAndNotLocked()
+    {
+        await using var factory = new SheetBuilderWebApplicationFactory();
+        using var client = factory.CreateClient();
+
+        using var pdfStream = PdfSampleFactory.CreateSamplePdf(pageCount: 2);
+        using var form = BuildMultipartForm(pdfStream, fileName: "no-csv.pdf", rotation: "0", order: "Norm");
+
+        using var response = await client.PostAsync("/api/pdf/process", form);
+        response.EnsureSuccessStatusCode();
+
+        using var json = System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var root = json.RootElement;
+        Assert.False(root.GetProperty("downloadLocked").GetBoolean());
+        Assert.Equal("NotChecked", root.GetProperty("verification").GetProperty("outcome").GetString());
+    }
+
     private static MultipartFormDataContent BuildMultipartForm(Stream pdfStream, string fileName, string rotation, string order)
     {
         var content = new MultipartFormDataContent();

@@ -1,17 +1,28 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
-import { Settings, RotateCcw, ArrowUpDown } from 'lucide-react'
+import { Settings, RotateCcw, ArrowUpDown, ScanBarcode } from 'lucide-react'
 import { Card, CardHeader, CardContent, Button, Select, LoadingSpinner, Progress } from '../ui'
 import { FileUpload } from './FileUpload'
+import { CsvFileStatus } from './CsvFileStatus'
+import { useCsvLookups } from './useCsvLookups'
 import { useProcessPdf } from '../../services'
-import type { PdfProcessingRequest, UploadProgress, ChunkProgress, PdfProcessingResponse } from '../../types'
+import type {
+  PdfProcessingRequest,
+  UploadProgress,
+  ChunkProgress,
+  PdfProcessingResponse,
+  VerificationMode,
+  CsvSource,
+} from '../../types'
 import toast from 'react-hot-toast'
+import { formatMs } from '../../utils'
 
 const processingSchema = z.object({
   rotationAngle: z.number().min(0).max(360),
   order: z.enum(['Norm', 'Rev']),
+  verificationMode: z.enum(['Off', 'Rolls']),
 })
 
 type ProcessingFormData = z.infer<typeof processingSchema>
@@ -32,9 +43,20 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
   const [completedCount, setCompletedCount] = useState(0)
   const [isPaused, setIsPaused] = useState(false)
   const [isCancelled, setIsCancelled] = useState(false)
-  const [failedFiles, setFailedFiles] = useState<Array<{ file: File; error: unknown; retryCount: number }>>([])
+  // csvPath is kept so a retry is checked against the same CSV after the queue (and its lookups) are cleared.
+  const [failedFiles, setFailedFiles] = useState<
+    Array<{ file: File; error: unknown; retryCount: number; csvPath?: string; csvSource?: CsvSource }>
+  >([])
+  const [pickerFor, setPickerFor] = useState<File | null>(null)
   
   const { mutate: processPdf, isPending, error, reset } = useProcessPdf()
+  const csv = useCsvLookups()
+  const { sync: syncCsvLookups } = csv
+
+  // Look up the CSV of every newly queued file (in the background; adding files is never blocked).
+  useEffect(() => {
+    syncCsvLookups(selectedFiles)
+  }, [selectedFiles, syncCsvLookups])
 
   const showInfoToast = (message: string, icon = 'ℹ️') => {
     toast(message, { icon })
@@ -60,6 +82,7 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
     defaultValues: {
       rotationAngle: 180,
       order: 'Rev',
+      verificationMode: 'Rolls',
     },
   })
 
@@ -105,15 +128,19 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
     const retryData = {
       rotationAngle: watchedValues.rotationAngle,
       order: watchedValues.order,
+      verificationMode: watchedValues.verificationMode,
     }
     
-    for (const {file, retryCount} of filesToRetry) {
+    for (const {file, retryCount, csvPath, csvSource} of filesToRetry) {
       if (retryCount < 3) { // Max 3 retry attempts
         try {
           const request: PdfProcessingRequest = {
             pdfFile: file,
             rotationAngle: retryData.rotationAngle,
             order: retryData.order,
+            csvPath,
+            csvSource,
+            verificationMode: retryData.verificationMode,
           }
           
           const response = await new Promise<PdfProcessingResponse>((resolve, reject) => {
@@ -123,16 +150,24 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
             )
           })
           
-          toast.success(`✅ Retry successful: ${file.name}`)
+          notifyProcessed(file.name, response, '✅ Retry successful: ')
           onProcessingComplete?.(response)
         } catch (err) {
           console.error(`Retry failed for ${file.name}:`, err)
-          setFailedFiles(prev => [...prev, { file, error: err, retryCount: retryCount + 1 }])
+          setFailedFiles(prev => [...prev, { file, error: err, retryCount: retryCount + 1, csvPath, csvSource }])
           toast.error(`Retry failed: ${file.name}`)
         }
       } else {
         toast.error(`Max retries exceeded for: ${file.name}`)
       }
+    }
+  }
+
+  const notifyProcessed = (fileName: string, response: PdfProcessingResponse, prefix = '') => {
+    if (response.verification?.outcome === 'Blocked') {
+      toast.error(`${prefix}${fileName}: blocked by the CSV check, download locked`)
+    } else {
+      toast.success(`${prefix}${fileName} processed successfully!`)
     }
   }
 
@@ -217,10 +252,21 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
         const queueProgress = Math.round(((i) / selectedFiles.length) * 100)
         setCurrentStage(`Processing file ${i + 1} of ${selectedFiles.length} (${queueProgress}% complete)`)
 
+        // A lookup may still be running (up to ~20 s on a cold Cerm index); wait for it rather than skip the check.
+        // With the check off no CSV is needed, so never wait for (or send) one.
+        const checking = data.verificationMode !== 'Off'
+        if (checking && csv.get(file)?.status === 'loading') {
+          setCurrentStage(`Waiting for CSV lookup of ${file.name}…`)
+        }
+        const { csvPath, csvSource } = (checking ? await csv.resolveCsv(file) : undefined) ?? {}
+
         const request: PdfProcessingRequest = {
           pdfFile: file,
           rotationAngle: data.rotationAngle,
           order: data.order,
+          csvPath,
+          csvSource,
+          verificationMode: data.verificationMode,
         }
 
         try {
@@ -244,12 +290,12 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
           console.log(`🎉 Processing completed successfully for ${file.name}:`, response)
           results.push(response)
           setCompletedCount(prev => prev + 1)
-          toast.success(`${file.name} processed successfully!`)
+          notifyProcessed(file.name, response)
         } catch (err) {
           console.error(`💥 Error processing ${file.name}:`, err)
           toast.error(`Failed to process ${file.name}`)
           results.push(buildFailureResponse(file.name, err))
-          setFailedFiles(prev => [...prev, { file, error: err, retryCount: 0 }])
+          setFailedFiles(prev => [...prev, { file, error: err, retryCount: 0, csvPath, csvSource }])
           setCompletedCount(prev => prev + 1) // Count failed files too
         }
 
@@ -264,17 +310,21 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
       
       // Calculate total time and show completion summary
       const totalTime = queueStartTime ? Date.now() - queueStartTime.getTime() : 0
-      const totalTimeFormatted = new Date(totalTime).toISOString().substr(11, 8)
+      const totalTimeFormatted = formatMs(totalTime)
       const successCount = results.filter(r => r.success).length
       const failedCount = results.length - successCount
+      const blockedCount = results.filter(r => r.verification?.outcome === 'Blocked').length
       
-      if (failedCount === 0) {
+      if (blockedCount > 0) {
+        toast.error(`Queue completed: ${blockedCount} blocked by the CSV check, ${failedCount} failed (${totalTimeFormatted})`)
+      } else if (failedCount === 0) {
         toast.success(`🎉 All ${selectedFiles.length} files processed successfully in ${totalTimeFormatted}!`)
       } else {
         toast.success(`Queue completed: ${successCount} succeeded, ${failedCount} failed (${totalTimeFormatted})`)
       }
       
       // Reset form
+      setPickerFor(null)
       setSelectedFiles([])
       setUploadProgress(0)
       setCurrentStage('Ready')
@@ -309,6 +359,11 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
     { value: 'Rev', label: 'Reverse Order' },
   ]
 
+  const verificationOptions = [
+    { value: 'Rolls', label: 'Roll starts and ends' },
+    { value: 'Off', label: 'Off' },
+  ]
+
   const isProcessing = isPending || uploadProgress > 0
 
   return (
@@ -341,6 +396,19 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
               disabled={disabled || isProcessing}
               error={error?.message}
               currentlyProcessing={currentlyProcessing}
+              renderFileDetails={(file) => (
+                <CsvFileStatus
+                  state={csv.get(file)}
+                  picking={pickerFor === file}
+                  disabled={disabled || isProcessing}
+                  onPick={() => setPickerFor(file)}
+                  onCancelPick={() => setPickerFor(null)}
+                  onSelect={(entry) => {
+                    csv.choose(file, entry)
+                    setPickerFor(null)
+                  }}
+                />
+              )}
             />
           </div>
 
@@ -377,6 +445,23 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
             </div>
           </div>
 
+          {/* CSV check mode (whole queue) */}
+          <div>
+            <div className="flex items-center space-x-2 mb-2">
+              <ScanBarcode className="w-4 h-4 text-slate-600" />
+              <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                CSV check
+              </span>
+            </div>
+            <Select
+              aria-label="CSV check"
+              value={watchedValues.verificationMode}
+              onChange={(value: string) => setValue('verificationMode', value as VerificationMode)}
+              options={verificationOptions}
+              disabled={disabled || isProcessing}
+            />
+          </div>
+
           {/* Preview Settings */}
           <div className="p-4 bg-slate-50 dark:bg-slate-800 rounded-lg">
             <h4 className="text-sm font-medium text-slate-900 dark:text-slate-100 mb-2">
@@ -389,6 +474,12 @@ export function ProcessingForm({ onProcessingComplete, disabled = false }: Proce
                 {watchedValues.order === 'Rev' ? 'reversed' : 'maintained'}
               </p>
               <p>• Output will be custom-sized sheets (317mm × variable height)</p>
+              <p>
+                •{' '}
+                {watchedValues.verificationMode === 'Off'
+                  ? 'Barcodes will not be checked against the CSV'
+                  : `Barcodes will be checked against each file's CSV (roll starts and ends); files without a CSV are not checked`}
+              </p>
             </div>
           </div>
 

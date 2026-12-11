@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.sheetbuilder.frontend</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/miketenhoonte/PRODUCTION/SHEETBUILDER/SHEETBUILDER-2/start-frontend-sandbox.sh</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/miketenhoonte/PRODUCTION/SHEETBUILDER/SHEETBUILDER-2</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/miketenhoonte</string>
+        <key>PATH</key>
+        <string>/Users/miketenhoonte/.nvm/versions/node/v20.19.5/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>NVM_DIR</key>
+        <string>/Users/miketenhoonte/.nvm</string>
+    </dict>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+        <key>Crashed</key>
+        <true/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/miketenhoonte/Library/Logs/sheetbuilder-frontend.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/miketenhoonte/Library/Logs/sheetbuilder-frontend.error.log</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
