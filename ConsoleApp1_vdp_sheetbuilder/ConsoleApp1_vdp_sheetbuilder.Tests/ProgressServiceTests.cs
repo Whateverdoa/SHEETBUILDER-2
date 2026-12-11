@@ -60,6 +60,31 @@ namespace ConsoleApp1_vdp_sheetbuilder.Tests
         }
 
         [Fact]
+        public async Task SubscriberOnThreadPool_ReceivesEveryUpdateThroughCompletion()
+        {
+            // On the thread pool (no sync context, as in ASP.NET Core) a waiter's continuation used to run inside
+            // UpdateProgress, register the next waiter, and then lose it to UpdateProgress's own Clear().
+            var service = new ProgressService(NullLogger<ProgressService>.Instance);
+            var jobId = service.CreateJob();
+            var reading = Task.Run(() => ReadAll(service, jobId, TimeSpan.FromSeconds(10)));
+            await Task.Delay(200);
+
+            var clock = Stopwatch.StartNew();
+            await Task.Run(async () =>
+            {
+                service.UpdateProgress(jobId, new ProcessingProgress { Stage = "PreparingDimensions" });
+                await Task.Delay(50);
+                service.UpdateProgress(jobId, new ProcessingProgress { Stage = "ProcessingPages", PercentageComplete = 50 });
+                await Task.Delay(50);
+                service.CompleteJob(jobId, new PdfProcessingResponse { Success = true });
+            });
+            var seen = await reading;
+
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), $"stream took {clock.Elapsed.TotalSeconds:F1}s");
+            Assert.Equal("Completed", seen[^1].Stage);
+        }
+
+        [Fact]
         public async Task SubscriberDuringProcessing_GetsCurrentStateThenTheRest()
         {
             var service = new ProgressService(NullLogger<ProgressService>.Instance);

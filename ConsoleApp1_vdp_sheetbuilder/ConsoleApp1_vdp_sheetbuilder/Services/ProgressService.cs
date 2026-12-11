@@ -56,26 +56,28 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             if (!_jobs.TryGetValue(jobId, out var job)) return;
 
             progress.JobId = jobId;
-            job.Progress = progress;
 
-            // Notify all subscribers
-            if (_subscribers.TryGetValue(jobId, out var subscribers))
+            if (!_subscribers.TryGetValue(jobId, out var subscribers))
             {
-                lock (subscribers)
-                {
-                    foreach (var subscriber in subscribers.ToList())
-                    {
-                        try
-                        {
-                            subscriber.SetResult(progress);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogWarning(ex, "Failed to notify progress subscriber for job {JobId}", jobId);
-                        }
-                    }
-                    subscribers.Clear();
-                }
+                job.Progress = progress;
+                return;
+            }
+
+            // Take the waiters out under the lock and wake them after it. A woken subscriber registers its next
+            // waiter straight away; clearing the list after waking them used to throw that new waiter away, so
+            // the stream heard nothing more until its 30-second timeout.
+            List<TaskCompletionSource<ProcessingProgress>> waiting;
+            lock (subscribers)
+            {
+                job.Progress = progress;
+                waiting = subscribers.ToList();
+                subscribers.Clear();
+            }
+
+            foreach (var subscriber in waiting)
+            {
+                // A waiter whose own timeout already cancelled it is skipped.
+                subscriber.TrySetResult(progress);
             }
         }
 
@@ -174,7 +176,7 @@ namespace ConsoleApp1_vdp_sheetbuilder.Services
             while (!cancellationToken.IsCancellationRequested)
             {
                 ProcessingProgress? progress = null;
-                var tcs = new TaskCompletionSource<ProcessingProgress>();
+                var tcs = new TaskCompletionSource<ProcessingProgress>(TaskCreationOptions.RunContinuationsAsynchronously);
 
                 if (!_subscribers.TryGetValue(jobId, out var subscribers))
                 {
